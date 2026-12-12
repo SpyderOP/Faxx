@@ -13,6 +13,13 @@ from datetime import datetime, timezone
 from typing import Iterator, Optional
 
 from app.config import DB_PATH, SRS_DISCLAIMER
+from app.services.mongo_auth import (
+    count_users_mongo,
+    get_user_by_token_mongo,
+    is_mongo_auth_enabled,
+    login_user_mongo,
+    register_user_mongo,
+)
 
 
 @contextmanager
@@ -232,6 +239,8 @@ def _verify_password(password: str, stored_hash: str) -> bool:
 
 def register_user(name: str, email: str, password: str) -> dict:
     """Create a user account and return public user info + session token."""
+    if is_mongo_auth_enabled():
+        return register_user_mongo(name, email, password, _hash_password)
     clean_email = email.strip().lower()
     now = datetime.now(timezone.utc).isoformat()
     user_id = uuid.uuid4().hex[:12]
@@ -253,6 +262,8 @@ def register_user(name: str, email: str, password: str) -> dict:
 
 def login_user(email: str, password: str) -> Optional[dict]:
     """Verify credentials and issue a new session token."""
+    if is_mongo_auth_enabled():
+        return login_user_mongo(email, password, _verify_password)
     clean_email = email.strip().lower()
     now = datetime.now(timezone.utc).isoformat()
     with get_conn() as conn:
@@ -277,6 +288,8 @@ def get_user_by_token(token: Optional[str]) -> Optional[dict]:
     """Return user record for a Bearer/session token."""
     if not token:
         return None
+    if is_mongo_auth_enabled():
+        return get_user_by_token_mongo(token)
     with get_conn() as conn:
         row = conn.execute(
             """
@@ -641,7 +654,11 @@ def get_admin_dashboard_data() -> dict:
     with get_conn() as conn:
         total_videos = int(conn.execute("SELECT COUNT(*) AS c FROM video_checks").fetchone()["c"])
         total_claims = int(conn.execute("SELECT COUNT(*) AS c FROM claims").fetchone()["c"])
-        total_users = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"])
+        total_users = (
+            count_users_mongo()
+            if is_mongo_auth_enabled()
+            else int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"])
+        )
         open_disputes = int(conn.execute("SELECT COUNT(*) AS c FROM disputes WHERE status = 'open'").fetchone()["c"])
         flagged_videos = int(conn.execute("SELECT COUNT(*) AS c FROM video_checks WHERE flagged_for_review = 1").fetchone()["c"])
 

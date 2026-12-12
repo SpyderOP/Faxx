@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -58,6 +59,7 @@ from app.services.extractor import (
     normalize_video_url,
 )
 from app.services.fact_checker import analyze_video_fact_check
+from app.services.mongo_auth import is_mongo_auth_enabled
 
 
 @asynccontextmanager
@@ -93,7 +95,7 @@ def _extract_user_id(authorization: Optional[str]) -> Optional[str]:
 
 
 def _require_admin(x_admin_passcode: Optional[str]) -> None:
-    if ADMIN_PASSCODE and (x_admin_passcode or "").strip() != ADMIN_PASSCODE:
+    if ADMIN_PASSCODE and not hmac.compare_digest((x_admin_passcode or "").strip(), ADMIN_PASSCODE):
         raise HTTPException(status_code=403, detail="Invalid or missing Admin Passcode.")
 
 
@@ -122,6 +124,7 @@ def health_status():
         },
         "max_upload_mb": MAX_UPLOAD_MB,
         "admin_protected": bool(ADMIN_PASSCODE),
+        "auth_backend": "mongodb" if is_mongo_auth_enabled() else "sqlite",
         "disclaimer": SRS_DISCLAIMER,
     }
 

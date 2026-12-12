@@ -248,5 +248,116 @@ class FaxxServerTests(unittest.TestCase):
         self.assertEqual(removed.status_code, 200)
 
 
+class _InMemoryCollection:
+    """Minimal PyMongo collection stub for isolated unit testing."""
+
+    def __init__(self) -> None:
+        self.docs: list[dict] = []
+
+    def create_index(self, *_args, **_kwargs) -> None:
+        return None
+
+    def find_one(self, query: dict, projection: dict | None = None) -> dict | None:
+        for doc in self.docs:
+            if all(doc.get(k) == v for k, v in query.items()):
+                if not projection:
+                    return dict(doc)
+                if any(val == 0 for val in projection.values()):
+                    excluded = {k for k, val in projection.items() if val == 0}
+                    return {k: v for k, v in doc.items() if k not in excluded}
+                included = {k for k, val in projection.items() if val == 1}
+                return {k: v for k, v in doc.items() if k in included}
+        return None
+
+    def insert_one(self, doc: dict) -> None:
+        item = dict(doc)
+        item.setdefault("_id", f"obj_{len(self.docs)}")
+        self.docs.append(item)
+
+    def count_documents(self, query: dict) -> int:
+        return sum(1 for doc in self.docs if all(doc.get(k) == v for k, v in query.items()))
+
+
+class MongoAuthAndAdminProtectionTests(unittest.TestCase):
+    """Verify MongoDB user sign-in/registration and Admin Passcode enforcement."""
+
+    def test_mongo_auth_register_login_and_token_lookup(self) -> None:
+        from app.database import _hash_password, _verify_password
+        from app.services.mongo_auth import (
+            count_users_mongo,
+            get_user_by_token_mongo,
+            login_user_mongo,
+            register_user_mongo,
+        )
+
+        fake_db = {
+            "users": _InMemoryCollection(),
+            "user_sessions": _InMemoryCollection(),
+        }
+
+        created = register_user_mongo("Alex", "Alex@Example.com", "secret123", _hash_password, db=fake_db)
+        self.assertEqual(created["email"], "alex@example.com")
+        self.assertTrue(created["token"])
+        self.assertEqual(count_users_mongo(db=fake_db), 1)
+
+        with self.assertRaises(ValueError):
+            register_user_mongo("Alex2", "alex@example.com", "secret123", _hash_password, db=fake_db)
+
+        self.assertIsNone(login_user_mongo("alex@example.com", "wrongpass", _verify_password, db=fake_db))
+        logged_in = login_user_mongo("alex@example.com", "secret123", _verify_password, db=fake_db)
+        self.assertIsNotNone(logged_in)
+
+        profile = get_user_by_token_mongo(logged_in["token"], db=fake_db)
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["email"], "alex@example.com")
+        self.assertNotIn("password_hash", profile)
+
+    def test_admin_passcode_protection_enforced(self) -> None:
+        test_db = PROJECT_DIR / "test_admin_lock.db"
+        if test_db.exists():
+            test_db.unlink()
+        env = {
+            **os.environ,
+            "ADMIN_PASSCODE": "Spyderop@6969",
+            "DB_PATH": str(test_db),
+        }
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8012"],
+            cwd=str(PROJECT_DIR),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            url = "http://127.0.0.1:8012"
+            for _ in range(35):
+                try:
+                    if requests.get(f"{url}/api/health", timeout=1).status_code == 200:
+                        break
+                except Exception:
+                    time.sleep(0.3)
+
+            health = requests.get(f"{url}/api/health", timeout=5).json()
+            self.assertTrue(health["admin_protected"])
+
+            no_pass = requests.get(f"{url}/api/admin/dashboard", timeout=5)
+            self.assertEqual(no_pass.status_code, 403)
+
+            wrong_pass = requests.get(f"{url}/api/admin/dashboard", headers={"X-Admin-Passcode": "wrong"}, timeout=5)
+            self.assertEqual(wrong_pass.status_code, 403)
+
+            ok_pass = requests.get(
+                f"{url}/api/admin/dashboard",
+                headers={"X-Admin-Passcode": "Spyderop@6969"},
+                timeout=5,
+            )
+            self.assertEqual(ok_pass.status_code, 200)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+            if test_db.exists():
+                test_db.unlink()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
