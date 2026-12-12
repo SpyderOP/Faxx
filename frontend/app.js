@@ -1,4 +1,6 @@
-const API_BASE_URL = (window.FAXX_CONFIG?.API_BASE_URL || "").replace(/\/+$/, "");
+const rawApiBase = (window.FAXX_CONFIG?.API_BASE_URL || "").trim().replace(/\/+$/, "");
+const API_BASE_URL =
+  rawApiBase && !/^https?:\/\//i.test(rawApiBase) ? `https://${rawApiBase}` : rawApiBase;
 const apiUrl = (path) => `${API_BASE_URL}${path}`;
 
 const state = {
