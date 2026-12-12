@@ -34,6 +34,7 @@ class FaxxServerTests(unittest.TestCase):
         env = {
             **os.environ,
             "ADMIN_PASSCODE": "",
+            "MONGODB_URI": "mongodb+srv://<playzonex007_db_user>:<ChXT8nqVQSZRPINP>@cluster0.ze31ygs.mongodb.net/",
             "DB_PATH": str(test_db),
             "UPLOAD_DIR": str(test_uploads),
         }
@@ -319,6 +320,7 @@ class MongoAuthAndAdminProtectionTests(unittest.TestCase):
         env = {
             **os.environ,
             "ADMIN_PASSCODE": "Spyderop@6969",
+            "MONGODB_URI": "mongodb+srv://<playzonex007_db_user>:<ChXT8nqVQSZRPINP>@cluster0.ze31ygs.mongodb.net/",
             "DB_PATH": str(test_db),
         }
         proc = subprocess.Popen(

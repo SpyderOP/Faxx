@@ -22,7 +22,9 @@ MAX_VIDEO_DURATION_SEC = int(os.getenv("MAX_VIDEO_DURATION_SEC", "600"))
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "50"))
 APP_HOST = os.getenv("APP_HOST", "127.0.0.1")
 APP_PORT = int(os.getenv("PORT", os.getenv("APP_PORT", "8000")))
-ADMIN_PASSCODE = os.getenv("ADMIN_PASSCODE", "").strip()
+ADMIN_PASSCODE = os.getenv("ADMIN_PASSCODE", "Spyderop@6969").strip()
+MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
+MONGODB_DB_NAME = os.getenv("MONGODB_DB_NAME", "faxx").strip() or "faxx"
 CORS_ORIGINS = [
     origin.strip().rstrip("/")
     for origin in os.getenv("CORS_ORIGINS", "*").split(",")

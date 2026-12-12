@@ -654,11 +654,13 @@ def get_admin_dashboard_data() -> dict:
     with get_conn() as conn:
         total_videos = int(conn.execute("SELECT COUNT(*) AS c FROM video_checks").fetchone()["c"])
         total_claims = int(conn.execute("SELECT COUNT(*) AS c FROM claims").fetchone()["c"])
-        total_users = (
-            count_users_mongo()
-            if is_mongo_auth_enabled()
-            else int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"])
-        )
+        if is_mongo_auth_enabled():
+            try:
+                total_users = count_users_mongo()
+            except Exception:
+                total_users = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"])
+        else:
+            total_users = int(conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"])
         open_disputes = int(conn.execute("SELECT COUNT(*) AS c FROM disputes WHERE status = 'open'").fetchone()["c"])
         flagged_videos = int(conn.execute("SELECT COUNT(*) AS c FROM video_checks WHERE flagged_for_review = 1").fetchone()["c"])
 

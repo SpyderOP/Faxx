@@ -90,7 +90,10 @@ def _extract_user_id(authorization: Optional[str]) -> Optional[str]:
     if not authorization or not authorization.lower().startswith("bearer "):
         return None
     token = authorization.split(" ", 1)[1].strip()
-    user = get_user_by_token(token)
+    try:
+        user = get_user_by_token(token)
+    except Exception:
+        return None
     return user["id"] if user else None
 
 
@@ -255,12 +258,23 @@ def api_register_user(payload: UserRegisterRequest):
         return register_user(payload.name, payload.email, payload.password)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Authentication database unavailable: {exc}",
+        ) from exc
 
 
 @app.post("/api/auth/login")
 def api_login_user(payload: UserLoginRequest):
     """Sign in and return a Bearer session token."""
-    user = login_user(payload.email, payload.password)
+    try:
+        user = login_user(payload.email, payload.password)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Authentication database unavailable: {exc}",
+        ) from exc
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     return user
