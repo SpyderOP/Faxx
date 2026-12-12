@@ -1,0 +1,11 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "node -e \"if(process.env.FAXX_API_URL){require('fs').writeFileSync('config.js','window.FAXX_CONFIG = { API_BASE_URL: ' + JSON.stringify(process.env.FAXX_API_URL.replace(/\\/+$/, '')) + ' };\\n')}\"",
+  "outputDirectory": ".",
+  "rewrites": [
+    {
+      "source": "/((?!styles\\.css|app\\.js|config\\.js|favicon\\.ico).*)",
+      "destination": "/index.html"
+    }
+  ]
+}
