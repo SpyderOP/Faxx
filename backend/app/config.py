@@ -24,7 +24,7 @@ APP_HOST = os.getenv("APP_HOST", "127.0.0.1")
 APP_PORT = int(os.getenv("PORT", os.getenv("APP_PORT", "8000")))
 ADMIN_PASSCODE = os.getenv("ADMIN_PASSCODE", "").strip()
 CORS_ORIGINS = [
-    origin.strip()
+    origin.strip().rstrip("/")
     for origin in os.getenv("CORS_ORIGINS", "*").split(",")
     if origin.strip()
 ] or ["*"]
