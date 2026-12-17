@@ -20,7 +20,6 @@ const state = {
 };
 
 const els = {
-  aiModeBadge: document.getElementById("aiModeBadge"),
   authBtn: document.getElementById("authBtn"),
   verifyView: document.getElementById("verifyView"),
   historyView: document.getElementById("historyView"),
@@ -29,7 +28,6 @@ const els = {
   uploadForm: document.getElementById("uploadForm"),
   videoUrlInput: document.getElementById("videoUrlInput"),
   manualTranscriptInput: document.getElementById("manualTranscriptInput"),
-  forceRefreshCheckbox: document.getElementById("forceRefreshCheckbox"),
   toggleFallbackBtn: document.getElementById("toggleFallbackBtn"),
   fallbackBox: document.getElementById("fallbackBox"),
   submitBtn: document.getElementById("submitBtn"),
@@ -56,14 +54,15 @@ const els = {
   verdictBadge: document.getElementById("verdictBadge"),
   confidenceScore: document.getElementById("confidenceScore"),
   evidenceStrengthPill: document.getElementById("evidenceStrengthPill"),
-  contextScoreValue: document.getElementById("contextScoreValue"),
-  claimSeverityValue: document.getElementById("claimSeverityValue"),
-  aiPipelineValue: document.getElementById("aiPipelineValue"),
+  confirmedByList: document.getElementById("confirmedByList"),
+  tierSummaryPill: document.getElementById("tierSummaryPill"),
+  tierHelpBtn: document.getElementById("tierHelpBtn"),
+  tierHelpTooltip: document.getElementById("tierHelpTooltip"),
   reportSummary: document.getElementById("reportSummary"),
   conflictNoteBox: document.getElementById("conflictNoteBox"),
   conflictNoteText: document.getElementById("conflictNoteText"),
   correctInfoBox: document.getElementById("correctInfoBox"),
-  correctInfoText: document.getElementById("correctInfoText"),
+  correctInfoList: document.getElementById("correctInfoList"),
   insightsHeading: document.getElementById("insightsHeading"),
   insightsList: document.getElementById("insightsList"),
   correlationsList: document.getElementById("correlationsList"),
@@ -102,6 +101,7 @@ const els = {
   adminTabSources: document.getElementById("adminTabSources"),
   adminTabTopics: document.getElementById("adminTabTopics"),
   adminTabApi: document.getElementById("adminTabApi"),
+  adminTabRoles: document.getElementById("adminTabRoles"),
   factCardModal: document.getElementById("factCardModal"),
   closeFactCardModal: document.getElementById("closeFactCardModal"),
   factCardPreview: document.getElementById("factCardPreview"),
@@ -115,6 +115,9 @@ const els = {
   authNameInput: document.getElementById("authNameInput"),
   authEmailInput: document.getElementById("authEmailInput"),
   authPasswordInput: document.getElementById("authPasswordInput"),
+  toggleAuthPasswordPeek: document.getElementById("toggleAuthPasswordPeek"),
+  authPeekIconShow: document.getElementById("authPeekIconShow"),
+  authPeekIconHide: document.getElementById("authPeekIconHide"),
   authErrorBox: document.getElementById("authErrorBox"),
   authSubmitBtn: document.getElementById("authSubmitBtn"),
   authSignedInBox: document.getElementById("authSignedInBox"),
@@ -209,9 +212,9 @@ function setLoading(isLoading) {
     els.errorBox.classList.add("hidden");
     const steps = [
       "Extracting metadata & speech/text transcript...",
-      "Detecting factual claims, opinions & entities...",
-      "Querying tiered official, fact-check & web sources...",
-      "Generating grounded verdict & trend insights...",
+      "Sending full transcript to AI fact-checker...",
+      "Running critic audit to prevent hallucinations...",
+      "Validating cited URLs & calibrating confidence...",
     ];
     let idx = 0;
     els.progressTitle.textContent = steps[0];
@@ -228,6 +231,111 @@ function setLoading(isLoading) {
 function showError(msg) {
   els.errorBox.textContent = msg;
   els.errorBox.classList.remove("hidden");
+}
+
+function renderTranscriptParagraphs(rawText) {
+  const cleaned = (rawText || "")
+    .replace(/\[\d{1,3}:\d{2}\]\s*/g, "")
+    .replace(/[ \t]+/g, " ")
+    .trim();
+  if (!cleaned) {
+    return '<p class="transcript-para">No speech-to-text transcript available.</p>';
+  }
+  const paragraphs = cleaned
+    .split(/\n{2,}|\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  return `<p class="transcript-para">${paragraphs.map((p) => escapeHtml(p)).join(" ")}</p>`;
+}
+
+function renderTimestampedCorrections(report) {
+  const corrections = Array.isArray(report.corrections) && report.corrections.length
+    ? report.corrections
+    : (report.claims || [])
+        .filter((c) => c.verdict === "Incorrect" || c.verdict === "Partially Correct" || c.correct_info)
+        .map((c) => ({
+          timestamp_label: c.timestamp_label || "0:00",
+          verdict: c.verdict || "Partially Correct",
+          claim_text: c.claim_text || "",
+          correction: c.correct_info || c.explanation || "",
+        }))
+        .filter((c) => c.correction);
+
+  if (!corrections.length) {
+    const fallback = (report.correct_information || "").trim();
+    if (!fallback) return "";
+    const paras = fallback.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+    return paras
+      .map((para) => {
+        const m = para.match(/^\[(\d{1,3}:\d{2})\]\s*(?:\(([^)]+)\)\s*)?(.*)$/);
+        const ts = m ? m[1] : "";
+        const v = m && m[2] ? m[2] : report.overall_verdict || "Partially Correct";
+        const body = m ? m[3] : para;
+        return `
+          <div class="correction-item">
+            <div class="correction-head">
+              ${ts ? `<span class="correction-ts">@ ${escapeHtml(ts)}</span>` : ""}
+              <span class="verdict-badge ${verdictBadgeClass(v)}">${escapeHtml(v)}</span>
+            </div>
+            <p class="correction-body">${escapeHtml(body)}</p>
+          </div>`;
+      })
+      .join("");
+  }
+
+  return corrections
+    .map(
+      (item) => `
+      <div class="correction-item">
+        <div class="correction-head">
+          ${item.timestamp_label && item.timestamp_label !== "0:00" ? `<span class="correction-ts">@ ${escapeHtml(item.timestamp_label)}</span>` : ""}
+          <span class="verdict-badge ${verdictBadgeClass(item.verdict)}">${escapeHtml(item.verdict)}</span>
+        </div>
+        ${
+          item.claim_text
+            ? `<div class="correction-claim"><strong>Claim:</strong> "${escapeHtml(item.claim_text)}"</div>`
+            : ""
+        }
+        <p class="correction-body">${escapeHtml(item.correction)}</p>
+      </div>`
+    )
+    .join("");
+}
+
+function deriveConfirmedBy(report) {
+  const providers = [];
+  const add = (name) => {
+    if (name && !providers.includes(name)) providers.push(name);
+  };
+  const mode = (report.ai_mode || "").toLowerCase();
+  if (mode.includes("gemini")) {
+    add("Gemini (2-Pass Verified)");
+    if ((report.sources || []).length > 0) add("Live URL Check");
+  }
+  if (mode.includes("groq")) add("Groq");
+  if (mode.includes("openai")) add("ChatGPT");
+
+  if (providers.length > 0) {
+    return providers;
+  }
+
+  add("Offline Fallback (Low Evidence)");
+  return providers;
+}
+
+function deriveTierSummary(report) {
+  const tiers = Array.from(
+    new Set(
+      (report.sources || [])
+        .map((s) => Number(s.tier))
+        .filter((t) => t === 1 || t === 2 || t === 3)
+    )
+  ).sort((a, b) => a - b);
+
+  if (!tiers.length) return "Tier 3";
+  if (tiers.length === 1) return `Tier ${tiers[0]}`;
+  return `Tier ${tiers[0]}-${tiers[tiers.length - 1]}`;
 }
 
 function renderReport(report) {
@@ -266,17 +374,20 @@ function renderReport(report) {
     ? ents.map((e) => `<span class="entity-chip">${escapeHtml(e)}</span>`).join("")
     : '<span class="entity-chip">General Claim</span>';
 
-  els.reportExcerpt.textContent = report.transcript_excerpt || "No transcript excerpt available.";
+  els.reportExcerpt.innerHTML = renderTranscriptParagraphs(report.transcript_excerpt);
 
   els.verdictBadge.textContent = report.verdict_badge;
-  els.verdictBadge.className = `verdict-badge ${verdictBadgeClass(report.overall_verdict)}`;
+  els.verdictBadge.className = `verdict-badge verdict-badge-lg ${verdictBadgeClass(report.overall_verdict)}`;
   els.confidenceScore.textContent = `${report.confidence_score}% Confidence`;
   els.evidenceStrengthPill.textContent = `${report.evidence_strength || "Medium-High"} Evidence`;
 
-  els.contextScoreValue.textContent = `${report.context_score ?? 85} / 100`;
-  els.claimSeverityValue.textContent = report.claim_severity || "Low";
-  els.claimSeverityValue.className = severityClass(report.claim_severity || "Low");
-  els.aiPipelineValue.textContent = report.ai_mode;
+  const confirmedProviders = deriveConfirmedBy(report);
+  els.confirmedByList.innerHTML = confirmedProviders
+    .map((p) => `<span class="confirmed-chip">${escapeHtml(p)}</span>`)
+    .join("");
+  els.tierSummaryPill.textContent = deriveTierSummary(report);
+  els.tierHelpTooltip.classList.add("hidden");
+
   els.reportSummary.textContent = report.summary;
 
   if (report.conflicting_sources_note) {
@@ -286,13 +397,14 @@ function renderReport(report) {
     els.conflictNoteBox.classList.add("hidden");
   }
 
-  if (report.overall_verdict === "Incorrect" || report.overall_verdict === "Partially Correct") {
+  const correctionsHtml = renderTimestampedCorrections(report);
+  if (correctionsHtml && (report.overall_verdict === "Incorrect" || report.overall_verdict === "Partially Correct" || (report.corrections && report.corrections.length))) {
     els.correctInfoBox.classList.remove("hidden");
-    els.correctInfoText.textContent =
-      report.correct_information || "See the verified sources below for complete context.";
+    els.correctInfoList.innerHTML = correctionsHtml;
     els.insightsHeading.textContent = "Correlated Insights & Context";
   } else {
     els.correctInfoBox.classList.add("hidden");
+    els.correctInfoList.innerHTML = "";
     els.insightsHeading.textContent = "Related Insights & Deeper Context";
   }
 
@@ -312,20 +424,23 @@ function renderReport(report) {
 
   // Claim-Level Timeline (SRS 7.13)
   const claims = report.claims || [];
-  els.claimTimelineBar.innerHTML = claims
-    .map(
-      (claim, idx) => `
+  els.claimTimelineBar.innerHTML = claims.length
+    ? claims
+        .map(
+          (claim, idx) => `
       <button type="button" class="timeline-node" data-claim-idx="${idx}">
         <strong>${escapeHtml(claim.timestamp_label)}</strong>
         <span class="verdict-badge ${verdictBadgeClass(claim.verdict)}">${escapeHtml(claim.verdict)}</span>
         <span>${escapeHtml((claim.claim_text || "").slice(0, 42))}${claim.claim_text.length > 42 ? "..." : ""}</span>
       </button>`
-    )
-    .join("");
+        )
+        .join("")
+    : '<span class="stats-text">No timestamped factual claims detected in this clip.</span>';
 
-  els.claimsList.innerHTML = claims
-    .map(
-      (claim, idx) => `
+  els.claimsList.innerHTML = claims.length
+    ? claims
+        .map(
+          (claim, idx) => `
       <div class="claim-card" id="claimCard_${idx}">
         <div class="claim-top">
           <div class="pill-cluster">
@@ -335,9 +450,9 @@ function renderReport(report) {
           <span class="claim-time">@ ${escapeHtml(claim.timestamp_label)}</span>
         </div>
         <div class="claim-text">"${escapeHtml(claim.claim_text)}"</div>
-        <div class="claim-exp">${escapeHtml(claim.explanation)}</div>
+        <div class="claim-exp">${escapeHtml(claim.explanation).replace(/\n/g, "<br/>")}</div>
         <div class="claim-meta-line">
-          Context: ${claim.context_score ?? 85}/100 &bull; Severity: <span class="${severityClass(claim.severity)}">${escapeHtml(claim.severity || "Low")}</span>
+          Severity: <span class="${severityClass(claim.severity)}">${escapeHtml(claim.severity || "Low")}</span>
           ${claim.context_gap ? `<br/><em>Context gap: ${escapeHtml(claim.context_gap)}</em>` : ""}
         </div>
         ${
@@ -346,8 +461,9 @@ function renderReport(report) {
             : ""
         }
       </div>`
-    )
-    .join("");
+        )
+        .join("")
+    : '<div class="claim-card">No verifiable factual claims were asserted (e.g., pure question, CTA, or teaser clip).</div>';
 
   if (report.sources && report.sources.length > 0) {
     els.sourcesList.innerHTML = report.sources
@@ -370,7 +486,7 @@ function renderReport(report) {
       .join("");
   } else {
     els.sourcesList.innerHTML =
-      '<div class="claim-card">No live external URLs matched automatically. Configure TAVILY_API_KEY, GOOGLE_FACT_CHECK_API_KEY, or GEMINI_API_KEY in .env for deeper citations.</div>';
+      '<div class="claim-card">No live verified external URLs returned for this check — confidence has been lowered accordingly.</div>';
   }
 
   els.reportDisclaimer.textContent =
@@ -479,7 +595,6 @@ async function loadTrending() {
     return;
   }
   const data = await resp.json();
-  els.aiModeBadge.textContent = `AI Mode: ${data.ai_mode}`;
 
   els.hotTopicsBar.innerHTML = (data.topics || [])
     .slice(0, 8)
@@ -564,7 +679,7 @@ function openFactCardModal() {
     <p class="trend-card-summary">${escapeHtml(r.summary)}</p>
     <div class="fact-card-meta">
       <span>Confidence: ${r.confidence_score}% (${escapeHtml(r.evidence_strength)})</span>
-      <span>Context: ${r.context_score}/100</span>
+      <span>Severity: ${escapeHtml(r.claim_severity || "Low")}</span>
       <span>Sources: ${(r.sources || []).length}</span>
     </div>
   `;
@@ -615,7 +730,7 @@ function downloadFactCardPng() {
   ctx.fillStyle = "#00e5ff";
   ctx.font = "bold 18px Segoe UI, sans-serif";
   ctx.fillText(
-    `Confidence: ${r.confidence_score}% (${r.evidence_strength})   •   Context Score: ${r.context_score}/100   •   Sources: ${(r.sources || []).length}`,
+    `Confidence: ${r.confidence_score}% (${r.evidence_strength})   •   Severity: ${r.claim_severity || "Low"}   •   Sources: ${(r.sources || []).length}`,
     56,
     420
   );
@@ -686,6 +801,7 @@ function clearAdminDashboardContent() {
   els.adminTabSources.innerHTML = "";
   els.adminTabTopics.innerHTML = "";
   els.adminTabApi.innerHTML = "";
+  els.adminTabRoles.innerHTML = "";
 }
 
 async function loadAdminDashboard(fromModal = false) {
@@ -734,7 +850,8 @@ async function loadAdminDashboard(fromModal = false) {
   renderAdminDisputes(data.disputes || []);
   renderAdminSources(data.trusted_sources || []);
   renderAdminTopics(data.trending_topics || []);
-  renderAdminApi(data.api_usage || [], data.ai_mode);
+  renderAdminApi(data.api_usage || [], data.ai_mode, data.api_keys_status || [], data.api_summary || null);
+  renderAdminRoles(data.api_role_mapping || [], data.api_keys_status || []);
 }
 
 function renderAdminChecks(checks) {
@@ -859,9 +976,46 @@ function renderAdminTopics(topics) {
     </table>`;
 }
 
-function renderAdminApi(logs, aiMode) {
+function apiKeyStatusClass(status) {
+  if (status === "Working") return "badge-correct";
+  if (status === "Not Working") return "badge-incorrect";
+  return "badge-unverified";
+}
+
+function renderAdminApi(logs, aiMode, apiKeysStatus = [], apiSummary = null) {
+  const rowSumCalls = logs.reduce((acc, l) => acc + Number(l.calls || 0), 0);
+  const rowSumErrors = logs.reduce((acc, l) => acc + Number(l.errors || 0), 0);
+  const totalCalls = apiSummary ? Number(apiSummary.total_calls ?? rowSumCalls) : rowSumCalls;
+  const aiCalls = apiSummary ? Number(apiSummary.ai_model_calls ?? 0) : logs.filter((l) => String(l.endpoint || "").startsWith("llm:")).reduce((a, l) => a + Number(l.calls || 0), 0);
+  const cacheHits = apiSummary ? Number(apiSummary.cache_hits ?? 0) : logs.filter((l) => l.provider === "cache").reduce((a, l) => a + Number(l.calls || 0), 0);
+  const totalErrors = apiSummary ? Number(apiSummary.total_errors ?? rowSumErrors) : rowSumErrors;
+
   els.adminTabApi.innerHTML = `
     <p class="stats-text" style="margin-bottom:12px;">Active AI Provider: <strong>${escapeHtml(aiMode)}</strong></p>
+    <h4 style="margin-bottom:8px;font-size:0.92rem;">API Key Health Status</h4>
+    <table class="admin-table" style="margin-bottom:18px;">
+      <thead><tr><th>Service</th><th>Env Variable</th><th>Working For</th><th>Key</th><th>Status</th><th>Details</th></tr></thead>
+      <tbody>
+        ${
+          apiKeysStatus.length
+            ? apiKeysStatus
+                .map(
+                  (k) => `
+              <tr>
+                <td><strong>${escapeHtml(k.label)}</strong></td>
+                <td><code>${escapeHtml(k.env_name)}</code></td>
+                <td class="stats-text">${escapeHtml(k.purpose || "")}</td>
+                <td><code>${escapeHtml(k.masked || "—")}</code></td>
+                <td><span class="verdict-badge ${apiKeyStatusClass(k.status)}">${escapeHtml(k.status)}</span></td>
+                <td class="stats-text">${escapeHtml(k.detail || "")}</td>
+              </tr>`
+                )
+                .join("")
+            : '<tr><td colspan="6">API key status unavailable.</td></tr>'
+        }
+      </tbody>
+    </table>
+    <h4 style="margin-bottom:8px;font-size:0.92rem;">Endpoint Usage</h4>
     <table class="admin-table">
       <thead><tr><th>Endpoint</th><th>Provider / Mode</th><th>Calls</th><th>Avg Latency</th><th>Errors</th></tr></thead>
       <tbody>
@@ -880,6 +1034,65 @@ function renderAdminApi(logs, aiMode) {
                 )
                 .join("")
             : '<tr><td colspan="5">No API usage logged yet during this database session.</td></tr>'
+        }
+      </tbody>
+      <tfoot>
+        <tr class="api-total-row">
+          <td colspan="2"><strong>Total API Calls</strong></td>
+          <td><strong>${totalCalls}</strong></td>
+          <td>—</td>
+          <td><strong>${totalErrors}</strong></td>
+        </tr>
+      </tfoot>
+    </table>
+    <div class="api-calls-summary">
+      <div class="api-calls-tile"><span class="mini-label">Total API Calls</span><strong>${totalCalls}</strong></div>
+      <div class="api-calls-tile"><span class="mini-label">AI Model Calls</span><strong>${aiCalls}</strong></div>
+      <div class="api-calls-tile"><span class="mini-label">Cache Hits</span><strong>${cacheHits}</strong></div>
+      <div class="api-calls-tile"><span class="mini-label">Total Errors</span><strong>${totalErrors}</strong></div>
+    </div>`;
+}
+
+function renderAdminRoles(roleMapping = [], apiKeysStatus = []) {
+  els.adminTabRoles.innerHTML = `
+    <h4 style="margin-bottom:8px;font-size:0.92rem;">Which API Is Working For What</h4>
+    <table class="admin-table" style="margin-bottom:18px;">
+      <thead><tr><th>System Feature</th><th>Currently Active API</th><th>Fallback Chain</th><th>State</th></tr></thead>
+      <tbody>
+        ${
+          roleMapping.length
+            ? roleMapping
+                .map(
+                  (r) => `
+              <tr>
+                <td><strong>${escapeHtml(r.feature)}</strong></td>
+                <td>${escapeHtml(r.active_api)}</td>
+                <td class="stats-text">${escapeHtml(r.fallback_chain)}</td>
+                <td><span class="verdict-badge ${r.status === "Working" ? "badge-correct" : "badge-partial"}">${escapeHtml(r.status)}</span></td>
+              </tr>`
+                )
+                .join("")
+            : '<tr><td colspan="4">Role mapping unavailable.</td></tr>'
+        }
+      </tbody>
+    </table>
+    <h4 style="margin-bottom:8px;font-size:0.92rem;">API Keys &amp; Responsibilities</h4>
+    <table class="admin-table">
+      <thead><tr><th>API / Service</th><th>Working For</th><th>Status</th></tr></thead>
+      <tbody>
+        ${
+          apiKeysStatus.length
+            ? apiKeysStatus
+                .map(
+                  (k) => `
+              <tr>
+                <td><strong>${escapeHtml(k.label)}</strong><br/><code class="stats-text">${escapeHtml(k.env_name)}</code></td>
+                <td>${escapeHtml(k.purpose || "")}</td>
+                <td><span class="verdict-badge ${apiKeyStatusClass(k.status)}">${escapeHtml(k.status)}</span></td>
+              </tr>`
+                )
+                .join("")
+            : '<tr><td colspan="3">API key status unavailable.</td></tr>'
         }
       </tbody>
     </table>`;
@@ -908,8 +1121,17 @@ async function refreshAuthStatus() {
   els.authBtn.textContent = "Sign In";
 }
 
+function setAuthPeekState(visible) {
+  els.authPasswordInput.type = visible ? "text" : "password";
+  els.authPeekIconShow.classList.toggle("hidden", visible);
+  els.authPeekIconHide.classList.toggle("hidden", !visible);
+  els.toggleAuthPasswordPeek.setAttribute("aria-label", visible ? "Hide password" : "Show password");
+  els.toggleAuthPasswordPeek.setAttribute("title", visible ? "Hide password" : "Show password");
+}
+
 function openAuthModal() {
   els.authErrorBox.classList.add("hidden");
+  setAuthPeekState(false);
   if (state.user) {
     els.authForm.classList.add("hidden");
     els.authSignedInBox.classList.remove("hidden");
@@ -940,14 +1162,19 @@ document.querySelectorAll(".mode-tab").forEach((btn) => {
 });
 
 els.toggleFallbackBtn.addEventListener("click", () => {
-  els.fallbackBox.classList.toggle("hidden");
+  if (state.inputMode !== "url") {
+    document.querySelector('.mode-tab[data-input-mode="url"]').click();
+    els.fallbackBox.classList.remove("hidden");
+  } else {
+    els.fallbackBox.classList.toggle("hidden");
+  }
 });
 
 els.checkForm.addEventListener("submit", (e) => {
   e.preventDefault();
   const url = els.videoUrlInput.value.trim();
   if (!url) return;
-  submitVideoUrl(url, els.manualTranscriptInput.value.trim(), els.forceRefreshCheckbox.checked);
+  submitVideoUrl(url, els.manualTranscriptInput.value.trim(), false);
 });
 
 els.videoFileInput.addEventListener("change", () => {
@@ -961,6 +1188,17 @@ els.videoFileInput.addEventListener("change", () => {
 els.uploadForm.addEventListener("submit", (e) => {
   e.preventDefault();
   submitUploadedFile();
+});
+
+els.tierHelpBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  els.tierHelpTooltip.classList.toggle("hidden");
+});
+
+document.addEventListener("click", (e) => {
+  if (!els.tierHelpTooltip.classList.contains("hidden") && !e.target.closest(".tier-summary-wrap")) {
+    els.tierHelpTooltip.classList.add("hidden");
+  }
 });
 
 document.querySelectorAll(".chip-sample").forEach((btn) => {
@@ -1090,6 +1328,7 @@ document.querySelectorAll("[data-admin-tab]").forEach((btn) => {
     els.adminTabSources.classList.toggle("hidden", tab !== "sources");
     els.adminTabTopics.classList.toggle("hidden", tab !== "topics");
     els.adminTabApi.classList.toggle("hidden", tab !== "api");
+    els.adminTabRoles.classList.toggle("hidden", tab !== "roles");
   });
 });
 
@@ -1159,6 +1398,12 @@ els.toggleAdminPasscodePeek.addEventListener("click", () => {
   const isHidden = els.adminPasscodeModalInput.type === "password";
   setAdminPeekState(isHidden);
   els.adminPasscodeModalInput.focus();
+});
+
+els.toggleAuthPasswordPeek.addEventListener("click", () => {
+  const isHidden = els.authPasswordInput.type === "password";
+  setAuthPeekState(isHidden);
+  els.authPasswordInput.focus();
 });
 
 els.adminAuthForm.addEventListener("submit", async (e) => {

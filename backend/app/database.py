@@ -187,6 +187,9 @@ def _safe_json_loads(raw: Optional[str], fallback: object) -> object:
 def _row_to_dict(row: sqlite3.Row, cached: bool = False) -> dict:
     """Convert a database row into a VideoCheckResponse-compatible dict."""
     keys = row.keys()
+    claims_list = _safe_json_loads(row["claims_json"], [])
+    from app.services.fact_checker import build_timestamped_corrections
+
     return {
         "id": row["id"],
         "normalized_url": row["normalized_url"],
@@ -207,10 +210,11 @@ def _row_to_dict(row: sqlite3.Row, cached: bool = False) -> dict:
         "summary": row["summary"],
         "useful_insights": _safe_json_loads(row["useful_insights_json"], []),
         "correct_information": row["correct_information"],
+        "corrections": build_timestamped_corrections(claims_list, row["correct_information"]),
         "conflicting_sources_note": row["conflicting_sources_note"] if "conflicting_sources_note" in keys else None,
         "entities": _safe_json_loads(row["entities_json"], []) if "entities_json" in keys else [],
         "trending_correlations": _safe_json_loads(row["trending_correlations_json"], []),
-        "claims": _safe_json_loads(row["claims_json"], []),
+        "claims": claims_list,
         "sources": _safe_json_loads(row["sources_json"], []),
         "transcript_excerpt": row["transcript_excerpt"],
         "ai_mode": row["ai_mode"],
@@ -649,6 +653,19 @@ def log_api_usage(endpoint: str, provider: str, status_code: int, latency_ms: in
         pass
 
 
+def get_last_api_status(provider_prefix: str) -> Optional[int]:
+    """Return the most recent logged HTTP status code for a provider prefix (e.g. 'openai:')."""
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT status_code FROM api_usage_logs WHERE provider LIKE ? ORDER BY id DESC LIMIT 1",
+                (f"{provider_prefix}%",),
+            ).fetchone()
+            return int(row["status_code"]) if row else None
+    except Exception:
+        return None
+
+
 def get_admin_dashboard_data() -> dict:
     """Aggregate system statistics, flagged checks, disputes, sources, topics, and API usage."""
     with get_conn() as conn:
@@ -698,11 +715,27 @@ def get_admin_dashboard_data() -> dict:
                 FROM api_usage_logs
                 GROUP BY endpoint, provider
                 ORDER BY calls DESC
-                LIMIT 15
+                LIMIT 30
                 """
             ).fetchall()
         ]
-        total_api_calls = int(conn.execute("SELECT COUNT(*) AS c FROM api_usage_logs").fetchone()["c"])
+        summary_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_calls,
+                SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS total_errors,
+                SUM(CASE WHEN provider = 'cache' THEN 1 ELSE 0 END) AS cache_hits,
+                SUM(CASE WHEN endpoint LIKE 'llm:%' THEN 1 ELSE 0 END) AS ai_model_calls
+            FROM api_usage_logs
+            """
+        ).fetchone()
+        total_api_calls = int(summary_row["total_calls"] or 0)
+        api_summary = {
+            "total_calls": total_api_calls,
+            "ai_model_calls": int(summary_row["ai_model_calls"] or 0),
+            "cache_hits": int(summary_row["cache_hits"] or 0),
+            "total_errors": int(summary_row["total_errors"] or 0),
+        }
 
     return {
         "stats": {
@@ -719,6 +752,7 @@ def get_admin_dashboard_data() -> dict:
         "trusted_sources": list_trusted_sources(),
         "trending_topics": get_trending_topics_summary(include_hidden=True),
         "api_usage": api_stats,
+        "api_summary": api_summary,
     }
 
 

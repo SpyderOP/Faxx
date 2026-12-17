@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
+import wave
 from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
@@ -18,7 +20,16 @@ import requests
 from bs4 import BeautifulSoup
 import yt_dlp
 
-from app.config import GEMINI_API_KEY, MAX_UPLOAD_MB, MAX_VIDEO_DURATION_SEC, UPLOAD_DIR
+from app.config import (
+    GEMINI_API_KEY,
+    GEMINI_FALLBACK_MODELS,
+    GEMINI_MODEL,
+    MAX_UPLOAD_MB,
+    MAX_VIDEO_DURATION_SEC,
+    OPENAI_API_KEY,
+    UPLOAD_DIR,
+)
+from app.database import log_api_usage
 
 YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 
@@ -246,7 +257,7 @@ def extract_video_context(raw_url: str, manual_transcript: Optional[str] = None)
         "transcript": transcript,
         "description": description,
         "manual_transcript": manual_text,
-        "combined_text": combined_text[:8000],
+        "combined_text": combined_text[:24000],
     }
 
 
@@ -273,85 +284,308 @@ def _parse_caption_file(raw_bytes: bytes) -> str:
     return " ".join(lines).strip()
 
 
+def _find_ffmpeg() -> Optional[str]:
+    """Locate ffmpeg binary from PATH or imageio-ffmpeg if installed."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        return ffmpeg_bin
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def _extract_audio_file(file_path: Path, suffix: str = ".mp3") -> Optional[Path]:
+    """Extract lightweight mono audio from a video/audio file using ffmpeg."""
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
+        return None
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_audio:
+        audio_out = Path(tmp_audio.name)
+    try:
+        cmd = [ffmpeg_bin, "-y", "-i", str(file_path), "-vn", "-ac", "1", "-ar", "16000"]
+        if suffix == ".mp3":
+            cmd.extend(["-b:a", "64k"])
+        cmd.append(str(audio_out))
+        proc = subprocess.run(cmd, capture_output=True, timeout=120)
+        if proc.returncode == 0 and audio_out.exists() and audio_out.stat().st_size > 0:
+            return audio_out
+    except Exception:
+        pass
+    audio_out.unlink(missing_ok=True)
+    return None
+
+
 def _transcribe_wav_bytes(wav_path: Path) -> str:
-    """Transcribe a WAV audio file using SpeechRecognition if available."""
+    """Transcribe a WAV audio file in 25-second chunks so 2+ minute videos are not truncated."""
     try:
         import speech_recognition as sr
 
         recognizer = sr.Recognizer()
-        with sr.AudioFile(str(wav_path)) as source:
-            audio_data = recognizer.record(source)
-        return recognizer.recognize_google(audio_data).strip()
+        with wave.open(str(wav_path), "rb") as wf:
+            frame_rate = wf.getframerate() or 16000
+            n_frames = wf.getnframes()
+            duration_sec = n_frames / float(frame_rate)
+
+        chunk_sec = 25
+        if duration_sec <= chunk_sec + 5:
+            with sr.AudioFile(str(wav_path)) as source:
+                audio_data = recognizer.record(source)
+            text = recognizer.recognize_google(audio_data).strip()
+            return f"[0:00] {text}" if text else ""
+
+        parts: list[str] = []
+        offset = 0.0
+        while offset < duration_sec:
+            with sr.AudioFile(str(wav_path)) as source:
+                audio_data = recognizer.record(source, offset=offset, duration=chunk_sec)
+            try:
+                chunk_text = recognizer.recognize_google(audio_data).strip()
+                if chunk_text:
+                    parts.append(f"[{_format_ts(offset)}] {chunk_text}")
+            except sr.UnknownValueError:
+                pass
+            offset += chunk_sec
+        return "\n".join(parts).strip()
     except Exception:
         return ""
 
 
-def _transcribe_with_gemini(raw_bytes: bytes, mime_type: str) -> str:
-    """Use Gemini multimodal API to transcribe uploaded video/audio if GEMINI_API_KEY is configured."""
-    if not GEMINI_API_KEY or len(raw_bytes) > 18 * 1024 * 1024:
+def _transcribe_with_openai(file_path: Path, raw_bytes: bytes, mime_type: str) -> str:
+    """Use OpenAI Whisper API for full-length timestamped speech-to-text (supports 2+ min)."""
+    if not OPENAI_API_KEY:
         return ""
+
+    upload_path = file_path
+    temp_audio: Optional[Path] = None
+    upload_bytes = raw_bytes
+    upload_mime = mime_type
+
     try:
-        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        # Whisper API has a 25 MB limit; extract compact MP3 if file is large or video
+        if len(raw_bytes) > 23 * 1024 * 1024:
+            temp_audio = _extract_audio_file(file_path, ".mp3")
+            if temp_audio:
+                upload_path = temp_audio
+                upload_bytes = temp_audio.read_bytes()
+                upload_mime = "audio/mpeg"
+            else:
+                return ""
+
         resp = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}",
-            json={
-                "contents": [
-                    {
-                        "parts": [
-                            {
-                                "text": (
-                                    "Transcribe all spoken dialogue and any visible on-screen claim text in this media. "
-                                    "Include approximate timestamps like [0:08] before sentences when possible."
-                                )
-                            },
-                            {"inline_data": {"mime_type": mime_type, "data": b64}},
-                        ]
-                    }
-                ]
+            "https://api.openai.com/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {OPENAI_API_KEY}"},
+            data={
+                "model": "whisper-1",
+                "response_format": "verbose_json",
+                "timestamp_granularities[]": "segment",
             },
-            timeout=45,
+            files={"file": (upload_path.name, upload_bytes, upload_mime)},
+            timeout=120,
         )
-        if resp.status_code == 200:
-            return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        if resp.status_code != 200:
+            return ""
+        payload = resp.json()
+        segments = payload.get("segments") or []
+        if segments:
+            lines: list[str] = []
+            for seg in segments:
+                txt = (seg.get("text") or "").strip()
+                if txt:
+                    ts = _format_ts(float(seg.get("start", 0)))
+                    lines.append(f"[{ts}] {txt}")
+            return "\n".join(lines).strip()
+        full_text = (payload.get("text") or "").strip()
+        return f"[0:00] {full_text}" if full_text else ""
     except Exception:
         return ""
+    finally:
+        if temp_audio and temp_audio.exists():
+            temp_audio.unlink(missing_ok=True)
+
+
+def _extract_gemini_text(payload: dict) -> str:
+    """Extract non-thought text parts from a Gemini generateContent response."""
+    parts = (payload.get("candidates") or [{}])[0].get("content", {}).get("parts") or []
+    texts = [
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
+    ]
+    return "".join(texts).strip()
+
+
+def _gemini_transcribe_parts(parts: list[dict]) -> str:
+    """Run Gemini multimodal transcription across the working model fallback chain."""
+    models_to_try = list(dict.fromkeys([*GEMINI_FALLBACK_MODELS, "gemini-3.5-transcribe"]))
+    for model in models_to_try:
+        t0 = time.perf_counter()
+        try:
+            gen_resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}",
+                json={"contents": [{"parts": parts}]},
+                timeout=120,
+            )
+            log_api_usage("llm:stt", f"gemini:{model}", gen_resp.status_code, int((time.perf_counter() - t0) * 1000))
+            if gen_resp.status_code == 200:
+                text = _extract_gemini_text(gen_resp.json())
+                if text:
+                    return text
+            if gen_resp.status_code in {401, 403}:
+                return ""
+        except Exception:
+            log_api_usage("llm:stt", f"gemini:{model}", 500, int((time.perf_counter() - t0) * 1000))
+            continue
+    return ""
+
+
+def _transcribe_with_gemini_file_api(raw_bytes: bytes, mime_type: str, filename: str) -> str:
+    """Upload larger media (>18 MB) via Gemini Files API and transcribe the full duration."""
+    file_name = None
+    try:
+        init_resp = requests.post(
+            f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={GEMINI_API_KEY}",
+            headers={
+                "X-Goog-Upload-Protocol": "resumable",
+                "X-Goog-Upload-Command": "start",
+                "X-Goog-Upload-Header-Content-Length": str(len(raw_bytes)),
+                "X-Goog-Upload-Header-Content-Type": mime_type,
+                "Content-Type": "application/json",
+            },
+            json={"file": {"display_name": filename}},
+            timeout=30,
+        )
+        upload_url = init_resp.headers.get("X-Goog-Upload-URL")
+        if not upload_url:
+            return ""
+
+        up_resp = requests.post(
+            upload_url,
+            headers={
+                "Content-Length": str(len(raw_bytes)),
+                "X-Goog-Upload-Offset": "0",
+                "X-Goog-Upload-Command": "upload, finalize",
+            },
+            data=raw_bytes,
+            timeout=120,
+        )
+        if up_resp.status_code >= 400:
+            return ""
+        file_info = up_resp.json().get("file", {})
+        file_uri = file_info.get("uri")
+        file_name = file_info.get("name")
+        if not file_uri:
+            return ""
+
+        for _ in range(20):
+            if file_info.get("state") == "ACTIVE":
+                break
+            time.sleep(1.5)
+            poll = requests.get(
+                f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={GEMINI_API_KEY}",
+                timeout=15,
+            )
+            if poll.status_code == 200:
+                file_info = poll.json()
+
+        return _gemini_transcribe_parts(
+            [
+                {
+                    "text": (
+                        "Transcribe ALL spoken dialogue and visible on-screen claim text across the ENTIRE "
+                        "duration of this media from 0:00 to the very end without summarizing or truncating. "
+                        "Organize into paragraphs with [M:SS] timestamps at the start of each paragraph."
+                    )
+                },
+                {"file_data": {"mime_type": mime_type, "file_uri": file_uri}},
+            ]
+        )
+    except Exception:
+        return ""
+    finally:
+        if file_name:
+            try:
+                requests.delete(
+                    f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={GEMINI_API_KEY}",
+                    timeout=10,
+                )
+            except Exception:
+                pass
+    return ""
+
+
+def _transcribe_with_gemini(file_path: Path, raw_bytes: bytes, mime_type: str) -> str:
+    """Use Gemini multimodal API to transcribe uploaded video/audio (supports 2+ min)."""
+    if not GEMINI_API_KEY:
+        return ""
+
+    temp_audio: Optional[Path] = None
+    send_bytes = raw_bytes
+    send_mime = mime_type
+
+    try:
+        if len(raw_bytes) > 18 * 1024 * 1024:
+            temp_audio = _extract_audio_file(file_path, ".mp3")
+            if temp_audio and temp_audio.stat().st_size <= 18 * 1024 * 1024:
+                send_bytes = temp_audio.read_bytes()
+                send_mime = "audio/mpeg"
+            else:
+                return _transcribe_with_gemini_file_api(raw_bytes, mime_type, file_path.name)
+
+        b64 = base64.b64encode(send_bytes).decode("ascii")
+        return _gemini_transcribe_parts(
+            [
+                {
+                    "text": (
+                        "Transcribe ALL spoken dialogue and any visible on-screen claim text across the ENTIRE "
+                        "duration of this media from start (0:00) to finish without summarizing or stopping early. "
+                        "Organize the transcript into clear paragraphs with [M:SS] timestamps at the start of each paragraph."
+                    )
+                },
+                {"inline_data": {"mime_type": send_mime, "data": b64}},
+            ]
+        )
+    except Exception:
+        return ""
+    finally:
+        if temp_audio and temp_audio.exists():
+            temp_audio.unlink(missing_ok=True)
     return ""
 
 
 def _transcribe_media_file(file_path: Path, ext: str, raw_bytes: bytes) -> str:
-    """Run available speech-to-text strategy on an uploaded audio/video file."""
+    """Run available speech-to-text strategy on an uploaded audio/video file (supports 2+ min)."""
     if ext in {".srt", ".vtt", ".txt"}:
         return _parse_caption_file(raw_bytes)
 
     mime = ALLOWED_UPLOAD_MIME.get(ext, "video/mp4")
-    gemini_transcript = _transcribe_with_gemini(raw_bytes, mime)
+
+    # 1. Try Gemini multimodal / Files API first (fast & supports 2+ min)
+    gemini_transcript = _transcribe_with_gemini(file_path, raw_bytes, mime)
     if gemini_transcript:
         return gemini_transcript
 
+    # 2. Fallback to OpenAI Whisper when configured
+    openai_transcript = _transcribe_with_openai(file_path, raw_bytes, mime)
+    if openai_transcript:
+        return openai_transcript
+
+    # 3. Chunked local WAV transcription (25s chunks so 2+ min audio is never cut off at 30-40s)
     if ext == ".wav":
         wav_text = _transcribe_wav_bytes(file_path)
         if wav_text:
             return wav_text
 
-    ffmpeg_bin = shutil.which("ffmpeg")
-    if ffmpeg_bin:
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
-            wav_out = Path(tmp_wav.name)
+    wav_out = _extract_audio_file(file_path, ".wav")
+    if wav_out:
         try:
-            proc = subprocess.run(
-                [ffmpeg_bin, "-y", "-i", str(file_path), "-vn", "-ac", "1", "-ar", "16000", str(wav_out)],
-                capture_output=True,
-                timeout=30,
-            )
-            if proc.returncode == 0 and wav_out.exists():
-                text = _transcribe_wav_bytes(wav_out)
-                if text:
-                    return text
-        except Exception:
-            pass
+            text = _transcribe_wav_bytes(wav_out)
+            if text:
+                return text
         finally:
-            if wav_out.exists():
-                wav_out.unlink(missing_ok=True)
+            wav_out.unlink(missing_ok=True)
     return ""
 
 
@@ -409,5 +643,5 @@ def extract_uploaded_video_context(
         "transcript": transcript,
         "description": "",
         "manual_transcript": manual_text,
-        "combined_text": combined_text[:8000],
+        "combined_text": combined_text[:24000],
     }

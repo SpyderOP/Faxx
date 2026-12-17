@@ -17,6 +17,27 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY", "").strip()
 GOOGLE_FACT_CHECK_API_KEY = os.getenv("GOOGLE_FACT_CHECK_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+GEMINI_CRITIC_MODEL = os.getenv("GEMINI_CRITIC_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite"
+GEMINI_FALLBACK_MODELS = [
+    m
+    for m in dict.fromkeys(
+        [
+            GEMINI_MODEL,
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-flash-lite-latest",
+            "gemini-3-flash-preview",
+        ]
+    )
+    if m
+]
+GEMINI_ENABLE_GOOGLE_SEARCH = os.getenv("GEMINI_ENABLE_GOOGLE_SEARCH", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
 
 MAX_VIDEO_DURATION_SEC = int(os.getenv("MAX_VIDEO_DURATION_SEC", "600"))
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "50"))
@@ -38,11 +59,13 @@ SRS_DISCLAIMER = (
 
 
 def get_active_ai_provider() -> str:
-    """Return the name of the configured LLM provider or fallback mode."""
+    """Return the name of the configured LLM provider(s) or fallback mode."""
+    if GEMINI_API_KEY and OPENAI_API_KEY:
+        return "gemini+openai"
     if GEMINI_API_KEY:
         return "gemini"
-    if GROQ_API_KEY:
-        return "groq"
     if OPENAI_API_KEY:
         return "openai"
+    if GROQ_API_KEY:
+        return "groq"
     return "grounded-fallback"

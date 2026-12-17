@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import hmac
 import time
 from contextlib import asynccontextmanager
 from typing import Optional
 from urllib.parse import unquote
 
+import requests
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import (
     ADMIN_PASSCODE,
     CORS_ORIGINS,
+    GEMINI_API_KEY,
+    GEMINI_CRITIC_MODEL,
+    GEMINI_FALLBACK_MODELS,
+    GEMINI_MODEL,
     GOOGLE_FACT_CHECK_API_KEY,
+    GROQ_API_KEY,
     MAX_UPLOAD_MB,
+    OPENAI_API_KEY,
+    OPENAI_MODEL,
     SRS_DISCLAIMER,
     TAVILY_API_KEY,
     get_active_ai_provider,
@@ -27,6 +36,7 @@ from app.database import (
     get_admin_dashboard_data,
     get_check_by_id,
     get_check_by_normalized_url,
+    get_last_api_status,
     get_trending_topics_summary,
     get_user_by_token,
     init_db,
@@ -120,10 +130,11 @@ def health_status():
         "status": "ok",
         "ai_mode": get_active_ai_provider(),
         "search_providers": {
-            "google_fact_check": bool(GOOGLE_FACT_CHECK_API_KEY),
-            "tavily": bool(TAVILY_API_KEY),
-            "wikipedia": True,
-            "duckduckgo": True,
+            "mode": "direct_ai_with_url_validation",
+            "rag_enabled": False,
+            "google_search_grounding": False,
+            "wikipedia": False,
+            "duckduckgo": False,
         },
         "max_upload_mb": MAX_UPLOAD_MB,
         "admin_protected": bool(ADMIN_PASSCODE),
@@ -175,7 +186,7 @@ def create_or_get_check(
 
     if not payload.force_refresh and not payload.manual_transcript:
         cached = get_check_by_normalized_url(normalized_url)
-        if cached:
+        if cached and not (cached.get("ai_mode") == "grounded-fallback" and provider != "grounded-fallback"):
             log_api_usage("/api/check", "cache", 200, int((time.perf_counter() - t0) * 1000))
             return cached
 
@@ -301,6 +312,261 @@ def api_user_history(authorization: Optional[str] = Header(default=None)):
 # --- Admin Module (SRS Section 7.21) ---
 
 
+def _mask_key(val: str) -> str:
+    if not val:
+        return "—"
+    if len(val) <= 10:
+        return "***"
+    return f"{val[:6]}...{val[-4:]}"
+
+
+def _probe_single_key(spec: tuple[str, str, str, str]) -> dict:
+    env_name, label, key_val, purpose = spec
+    if not key_val:
+        return {
+            "env_name": env_name,
+            "label": label,
+            "purpose": purpose,
+            "configured": False,
+            "status": "Not Found",
+            "detail": "Not configured in .env",
+            "masked": "—",
+        }
+    masked = _mask_key(key_val)
+    try:
+        if env_name == "GEMINI_API_KEY":
+            r = requests.get(
+                f"https://generativelanguage.googleapis.com/v1beta/models?key={key_val}",
+                timeout=5,
+            )
+            if r.status_code == 200:
+                available = {
+                    (m.get("name") or "").replace("models/", "")
+                    for m in (r.json().get("models") or [])
+                    if "generateContent" in (m.get("supportedGenerationMethods") or [])
+                }
+                usable = [m for m in GEMINI_FALLBACK_MODELS if m in available]
+                last_gem_status = get_last_api_status("gemini:")
+                if not usable:
+                    return {
+                        "env_name": env_name,
+                        "label": label,
+                        "purpose": purpose,
+                        "configured": True,
+                        "status": "Not Working",
+                        "detail": f"Configured model '{GEMINI_MODEL}' unavailable",
+                        "masked": masked,
+                    }
+                if last_gem_status == 429:
+                    return {
+                        "env_name": env_name,
+                        "label": label,
+                        "purpose": purpose,
+                        "configured": True,
+                        "status": "Not Working",
+                        "detail": "Last call hit quota/rate limit (HTTP 429)",
+                        "masked": masked,
+                    }
+                return {
+                    "env_name": env_name,
+                    "label": label,
+                    "purpose": purpose,
+                    "configured": True,
+                    "status": "Working",
+                    "detail": f"Model ready: {usable[0]}",
+                    "masked": masked,
+                }
+        elif env_name == "OPENAI_API_KEY":
+            r = requests.get(
+                "https://api.openai.com/v1/models",
+                headers={"Authorization": f"Bearer {key_val}"},
+                timeout=5,
+            )
+            if r.status_code == 200:
+                last_oai_status = get_last_api_status("openai:")
+                if last_oai_status == 429:
+                    return {
+                        "env_name": env_name,
+                        "label": label,
+                        "purpose": purpose,
+                        "configured": True,
+                        "status": "Not Working",
+                        "detail": "Key valid, but last call returned HTTP 429 (quota/credits exhausted)",
+                        "masked": masked,
+                    }
+                return {
+                    "env_name": env_name,
+                    "label": label,
+                    "purpose": purpose,
+                    "configured": True,
+                    "status": "Working",
+                    "detail": f"Key valid (model: {OPENAI_MODEL})",
+                    "masked": masked,
+                }
+        elif env_name == "GROQ_API_KEY":
+            r = requests.get(
+                "https://api.groq.com/openai/v1/models",
+                headers={"Authorization": f"Bearer {key_val}"},
+                timeout=4,
+            )
+        elif env_name == "TAVILY_API_KEY":
+            r = requests.post(
+                "https://api.tavily.com/search",
+                json={"api_key": key_val, "query": "test", "max_results": 1},
+                timeout=4,
+            )
+        elif env_name == "GOOGLE_FACT_CHECK_API_KEY":
+            r = requests.get(
+                f"https://factchecktools.googleapis.com/v1alpha1/claims:search?query=test&pageSize=1&key={key_val}",
+                timeout=4,
+            )
+        else:
+            return {
+                "env_name": env_name,
+                "label": label,
+                "purpose": purpose,
+                "configured": True,
+                "status": "Working",
+                "detail": "Configured",
+                "masked": masked,
+            }
+
+        if r.status_code == 200:
+            return {
+                "env_name": env_name,
+                "label": label,
+                "purpose": purpose,
+                "configured": True,
+                "status": "Working",
+                "detail": "Valid & reachable",
+                "masked": masked,
+            }
+        return {
+            "env_name": env_name,
+            "label": label,
+            "purpose": purpose,
+            "configured": True,
+            "status": "Not Working",
+            "detail": f"API returned HTTP {r.status_code}",
+            "masked": masked,
+        }
+    except Exception as exc:
+        return {
+            "env_name": env_name,
+            "label": label,
+            "purpose": purpose,
+            "configured": True,
+            "status": "Not Working",
+            "detail": f"Connection failed: {type(exc).__name__}",
+            "masked": masked,
+        }
+
+
+def check_api_keys_status() -> list[dict]:
+    """Check whether each configured API key is Working, Not Working, or Not Found."""
+    specs = [
+        (
+            "GEMINI_API_KEY",
+            "Google Gemini",
+            GEMINI_API_KEY,
+            f"Primary: 2-Pass Fact Verification ({GEMINI_MODEL} + Critic {GEMINI_CRITIC_MODEL}), Correction Engine & Multimodal STT",
+        ),
+        (
+            "OPENAI_API_KEY",
+            "OpenAI (ChatGPT & Whisper)",
+            OPENAI_API_KEY,
+            f"Fallback: Fact Verification ({OPENAI_MODEL}), Correction Engine & Whisper STT (when Gemini fails)",
+        ),
+        (
+            "GROQ_API_KEY",
+            "Groq",
+            GROQ_API_KEY,
+            "Tertiary Backup LLM for Fact Verification & Correction (when Gemini/OpenAI are unavailable)",
+        ),
+        (
+            "TAVILY_API_KEY",
+            "Tavily Search",
+            TAVILY_API_KEY,
+            "Optional (currently skipped — direct AI-only verification enabled to avoid noisy RAG)",
+        ),
+        (
+            "GOOGLE_FACT_CHECK_API_KEY",
+            "Google Fact Check",
+            GOOGLE_FACT_CHECK_API_KEY,
+            "Optional (currently skipped — direct AI-only verification enabled to avoid noisy RAG)",
+        ),
+    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        return list(pool.map(_probe_single_key, specs))
+
+
+def build_api_role_mapping(keys_status: list[dict]) -> list[dict]:
+    """Return a feature-by-feature map showing which API is actively working for each task."""
+    status_by_env = {k["env_name"]: k["status"] for k in keys_status}
+    is_up = lambda env: status_by_env.get(env) == "Working"
+
+    # Speech-to-Text (matches extractor.py order: Gemini -> OpenAI Whisper -> Chunked SpeechRecognition)
+    if is_up("GEMINI_API_KEY"):
+        stt_active = f"Google Gemini Multimodal ({GEMINI_MODEL})"
+        stt_state = "Working"
+    elif is_up("OPENAI_API_KEY"):
+        stt_active = "OpenAI Whisper API (OPENAI_API_KEY)"
+        stt_state = "Working"
+    else:
+        stt_active = "Chunked Google SpeechRecognition (25s chunks)"
+        stt_state = "Fallback"
+
+    # Fact Verification & Correction Engine (Gemini primary -> OpenAI fallback)
+    if is_up("GEMINI_API_KEY") and is_up("OPENAI_API_KEY"):
+        ai_active = "Google Gemini (Primary) → ChatGPT / OpenAI (Fallback)"
+        ai_state = "Working"
+    elif is_up("GEMINI_API_KEY"):
+        ai_active = f"Google Gemini ({GEMINI_MODEL} + Critic {GEMINI_CRITIC_MODEL})"
+        ai_state = "Working"
+    elif is_up("OPENAI_API_KEY"):
+        ai_active = f"ChatGPT / OpenAI ({OPENAI_MODEL})"
+        ai_state = "Working"
+    elif is_up("GROQ_API_KEY"):
+        ai_active = "Groq Llama-3.3-70B (GROQ_API_KEY)"
+        ai_state = "Working"
+    else:
+        ai_active = "Offline Unverified Fallback (no Wiki / no DDG)"
+        ai_state = "Fallback"
+
+    return [
+        {
+            "feature": "Speech-to-Text (Video & Audio)",
+            "active_api": stt_active,
+            "fallback_chain": f"Gemini ({GEMINI_MODEL} → 3.5-transcribe) → OpenAI Whisper → Chunked SpeechRecognition",
+            "status": stt_state,
+        },
+        {
+            "feature": "Whole-Speech Verification (Pass 1)",
+            "active_api": ai_active,
+            "fallback_chain": f"Gemini ({GEMINI_MODEL}) → OpenAI ({OPENAI_MODEL}) → Groq → Offline Fallback",
+            "status": ai_state,
+        },
+        {
+            "feature": "Anti-Hallucination Critic Audit (Pass 2)",
+            "active_api": f"Gemini Critic ({GEMINI_CRITIC_MODEL})" if is_up("GEMINI_API_KEY") else ai_active,
+            "fallback_chain": f"Gemini ({GEMINI_CRITIC_MODEL} → fallback chain) → OpenAI ({OPENAI_MODEL})",
+            "status": ai_state,
+        },
+        {
+            "feature": "Source URL & Evidence Calibration",
+            "active_api": "Live HTTP URL Check + Confidence Capper (No RAG / No Wiki / No DDG)",
+            "fallback_chain": "Filters Wikipedia/DuckDuckGo → Drops 404/dead links → Lowers confidence if evidence is weak",
+            "status": "Working",
+        },
+        {
+            "feature": "User Accounts & Auth",
+            "active_api": "MongoDB Atlas" if is_mongo_auth_enabled() else "Local SQLite",
+            "fallback_chain": "MongoDB (MONGODB_URI) → SQLite",
+            "status": "Working",
+        },
+    ]
+
+
 @app.get("/api/admin/dashboard")
 def api_admin_dashboard(x_admin_passcode: Optional[str] = Header(default=None)):
     """Return system stats, analysed videos, disputes, trusted sources, trending topics, and API usage."""
@@ -308,6 +574,9 @@ def api_admin_dashboard(x_admin_passcode: Optional[str] = Header(default=None)):
     data = get_admin_dashboard_data()
     data["ai_mode"] = get_active_ai_provider()
     data["admin_protected"] = bool(ADMIN_PASSCODE)
+    keys_status = check_api_keys_status()
+    data["api_keys_status"] = keys_status
+    data["api_role_mapping"] = build_api_role_mapping(keys_status)
     return data
 
 

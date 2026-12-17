@@ -20,7 +20,6 @@ SEED_TRUSTED_SOURCES = [
     ("bbc.com", "BBC News / Verify", 2, "Trusted News / Fact-Check", "trusted"),
     ("snopes.com", "Snopes", 2, "Trusted News / Fact-Check", "trusted"),
     ("altnews.in", "Alt News", 2, "Trusted News / Fact-Check", "trusted"),
-    ("wikipedia.org", "Wikipedia", 3, "Encyclopedia", "trusted"),
 ]
 
 SEED_REPORTS = [

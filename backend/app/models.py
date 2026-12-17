@@ -54,6 +54,15 @@ class ClaimResult(BaseModel):
     sources: list[SourceItem] = Field(default_factory=list)
 
 
+class CorrectionItem(BaseModel):
+    """Timestamped paragraph-level correction for a specific claim."""
+
+    timestamp_label: str = "0:00"
+    verdict: VerdictType = "Incorrect"
+    claim_text: str
+    correction: str
+
+
 class TrendingCorrelation(BaseModel):
     """A trending topic correlated with the checked video."""
 
@@ -88,6 +97,7 @@ class VideoCheckResponse(BaseModel):
     summary: str
     useful_insights: list[str] = Field(default_factory=list)
     correct_information: Optional[str] = None
+    corrections: list[CorrectionItem] = Field(default_factory=list)
     conflicting_sources_note: Optional[str] = None
     entities: list[str] = Field(default_factory=list)
     trending_correlations: list[TrendingCorrelation] = Field(default_factory=list)

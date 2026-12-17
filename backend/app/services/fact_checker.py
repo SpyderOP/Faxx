@@ -1,9 +1,17 @@
-"""AI claim extraction, opinion/prediction detection, tiered RAG verification, and SRS insight generation."""
+"""Direct whole-TTS AI fact verification with 2-pass adversarial critic, live URL validation, and evidence-calibrated confidence.
+
+Zero DuckDuckGo, zero Wikipedia, zero noisy pre-search RAG scraping.
+Pipeline:
+  1. Stage 1 (Primary): Whole TTS transcript -> Gemini (model fallback chain) -> OpenAI fallback -> Groq fallback.
+  2. Stage 2 (Critic): Independent skeptical auditor pass reviews Stage 1 against the raw transcript to catch misinterpretations, wrong corrections, invented URLs, or overconfidence.
+  3. Stage 3 (Guardrails): Blocklist filter (no Wiki/DDG), live HTTP reachability validation on every cited URL, and deterministic confidence capping based on real verified evidence.
+"""
 
 from __future__ import annotations
 
 import json
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -12,13 +20,20 @@ import requests
 
 from app.config import (
     GEMINI_API_KEY,
+    GEMINI_CRITIC_MODEL,
+    GEMINI_ENABLE_GOOGLE_SEARCH,
+    GEMINI_FALLBACK_MODELS,
+    GEMINI_MODEL,
     GROQ_API_KEY,
     OPENAI_API_KEY,
+    OPENAI_MODEL,
     SRS_DISCLAIMER,
     get_active_ai_provider,
 )
+from app.database import log_api_usage
 from app.models import (
     ClaimResult,
+    CorrectionItem,
     EvidenceStrength,
     SeverityLevel,
     SourceItem,
@@ -26,19 +41,24 @@ from app.models import (
     TrendingCorrelation,
     VerdictType,
 )
-from app.services.search_rag import search_evidence
+from app.services.search_rag import (
+    classify_domain_credibility,
+    is_disallowed_domain,
+    validate_source_urls,
+)
 
 CATEGORY_KEYWORDS = {
-    "Health": ("health", "cure", "weight", "thyroid", "diet", "vitamin", "doctor", "cancer", "sleep", "gym", "protein", "creatine", "diabetes"),
-    "Finance": ("money", "stock", "crypto", "upi", "rbi", "tax", "loan", "bank", "invest", "income", "crore", "rich", "npci", "fee"),
-    "Tech": ("ai", "iphone", "android", "chatgpt", "hack", "app", "google", "meta", "cyber", "battery", "wifi", "quantum", "cpu"),
-    "Science": ("space", "nasa", "isro", "climate", "earth", "physics", "quantum", "planet", "dna", "moon", "sun"),
-    "Policy & News": ("govt", "government", "law", "bill", "election", "ministry", "supreme court", "ban", "rule", "parliament"),
+    "Health": ("health", "cure", "weight", "thyroid", "diet", "vitamin", "doctor", "cancer", "sleep", "gym", "protein", "creatine", "diabetes", "medicine", "vaccine"),
+    "Finance": ("money", "stock", "crypto", "upi", "rbi", "tax", "loan", "bank", "invest", "income", "crore", "rich", "npci", "fee", "economy", "inflation"),
+    "Tech": ("ai", "iphone", "android", "chatgpt", "hack", "app", "google", "meta", "cyber", "battery", "wifi", "quantum", "cpu", "processor", "intel", "lga", "chip", "socket"),
+    "Science": ("space", "nasa", "isro", "climate", "earth", "physics", "quantum", "planet", "dna", "moon", "sun", "plane", "voyager", "radar", "jet", "aircraft"),
+    "Policy & News": ("govt", "government", "law", "bill", "election", "ministry", "supreme court", "ban", "rule", "parliament", "pentagon", "bhutan", "india", "asia", "country"),
 }
 
 HYPE_MYTH_PATTERNS = (
     "cures in",
     "cures cancer",
+    "cure cancer",
     "100% guaranteed",
     "overnight",
     "doctors hate",
@@ -99,6 +119,10 @@ VERDICT_BADGES: dict[VerdictType, str] = {
     "Unverified": "UNVERIFIED — Insufficient Evidence",
 }
 
+VALID_STATEMENT_TYPES = {"FACTUAL CLAIM", "FACT", "OPINION", "PREDICTION"}
+VALID_SEVERITIES = {"Low", "Medium", "High", "Critical"}
+VALID_EVIDENCE_LEVELS = {"strong", "moderate", "weak", "none"}
+
 
 def detect_category(text: str) -> str:
     """Infer primary content category from keywords."""
@@ -113,15 +137,72 @@ def detect_category(text: str) -> str:
     return best_cat
 
 
-def _compute_evidence_strength(confidence: int, sources: list[dict | SourceItem]) -> EvidenceStrength:
+def _compute_evidence_strength(confidence: int, sources: list[dict | SourceItem], evidence_level: str = "moderate") -> EvidenceStrength:
     has_tier1 = any((s.get("tier") if isinstance(s, dict) else s.tier) == 1 for s in sources)
-    if confidence >= 88 and (has_tier1 or len(sources) >= 2):
+    n_src = len(sources)
+    if confidence >= 85 and n_src >= 2 and (has_tier1 or n_src >= 3):
         return "High"
-    if confidence >= 75 and len(sources) >= 1:
+    if confidence >= 70 and n_src >= 1:
         return "Medium-High"
-    if confidence >= 60 and len(sources) >= 1:
+    if confidence >= 52 and (n_src >= 1 or evidence_level == "strong"):
         return "Medium"
     return "Low"
+
+
+def _calibrate_confidence(
+    raw_confidence: int,
+    verdict: VerdictType,
+    sources: list[SourceItem],
+    evidence_level: str,
+    evidence_points: list[str],
+) -> int:
+    """Cap AI confidence deterministically based on live verified evidence volume and quality."""
+    lvl = (evidence_level or "moderate").lower().strip()
+    if lvl not in VALID_EVIDENCE_LEVELS:
+        lvl = "moderate"
+
+    n_src = len(sources)
+    has_tier1 = any(s.tier == 1 for s in sources)
+    has_tier2 = any(s.tier == 2 for s in sources)
+
+    if lvl == "none":
+        cap = 38
+    elif n_src == 0:
+        cap = {"weak": 44, "moderate": 58, "strong": 70}.get(lvl, 52)
+    elif n_src == 1:
+        if lvl == "weak":
+            cap = 58
+        elif has_tier1 or has_tier2:
+            cap = 78
+        else:
+            cap = 64
+    elif n_src == 2:
+        if lvl == "weak":
+            cap = 64
+        elif has_tier1 or has_tier2:
+            cap = 88
+        else:
+            cap = 74
+    else:
+        if lvl == "weak":
+            cap = 70
+        elif has_tier1:
+            cap = 95
+        elif has_tier2:
+            cap = 90
+        else:
+            cap = 78
+
+    if verdict == "Unverified":
+        cap = min(cap, 55)
+
+    adjusted = min(int(raw_confidence), cap)
+    if not evidence_points and n_src == 0:
+        adjusted = min(adjusted, 40)
+    elif not evidence_points:
+        adjusted -= 10
+
+    return max(20, min(95, adjusted))
 
 
 def _detect_severity(text: str, category: str, verdict: VerdictType) -> SeverityLevel:
@@ -149,235 +230,625 @@ def _detect_statement_type(sentence: str) -> StatementType:
 def _extract_entities(text: str) -> list[str]:
     """Extract capitalized entities, acronyms, numbers, and percentages."""
     entities: list[str] = []
-    # Multi-word capitalized terms or acronyms
     for match in re.findall(r"\b(?:[A-Z][a-zA-Z0-9]+(?:\s+[A-Z][a-zA-Z0-9]+){0,2}|[A-Z]{2,6})\b", text):
-        if match.lower() in {"The", "This", "That", "When", "Why", "How", "Stop", "Warning", "Secret", "Drink"}:
+        if match.lower() in {"the", "this", "that", "when", "why", "how", "stop", "warning", "secret", "drink", "what", "video"}:
             continue
         if match not in entities:
             entities.append(match)
-    # Percentages, years, currency amounts
     for num in re.findall(r"(?:\d+(?:\.\d+)?%|[₹$]\d[\d,]*|\b(?:19|20)\d{2}\b)", text):
         if num not in entities:
             entities.append(num)
     return entities[:8]
 
 
+def _ts_to_seconds(ts_label: str) -> int:
+    """Convert a M:SS or MM:SS timestamp label to total seconds for chronological sorting."""
+    m = re.match(r"^\s*(\d{1,3}):(\d{2})", str(ts_label or ""))
+    if not m:
+        return 0
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def _parse_llm_json(raw: str) -> Optional[dict]:
+    """Parse JSON from an LLM response, stripping markdown code fences or prose around the JSON object."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            try:
+                data = json.loads(text[start : end + 1])
+                return data if isinstance(data, dict) else None
+            except Exception:
+                return None
+        return None
+
+
+def _extract_gemini_text(resp_json: dict) -> str:
+    """Extract non-thought text parts from a Gemini generateContent response."""
+    candidates = resp_json.get("candidates") or []
+    if not candidates:
+        return ""
+    parts = (candidates[0].get("content") or {}).get("parts") or []
+    texts = [
+        p.get("text", "")
+        for p in parts
+        if isinstance(p, dict) and not p.get("thought") and isinstance(p.get("text"), str)
+    ]
+    return "".join(texts).strip()
+
+
+def _extract_gemini_grounding_sources(resp_json: dict) -> list[SourceItem]:
+    """Extract real verified source links from Gemini Google Search groundingMetadata if enabled."""
+    sources: list[SourceItem] = []
+    seen: set[str] = set()
+    try:
+        candidates = resp_json.get("candidates") or []
+        if not candidates:
+            return []
+        meta = candidates[0].get("groundingMetadata") or {}
+        for chunk in meta.get("groundingChunks") or []:
+            web = chunk.get("web") or {}
+            url = (web.get("uri") or "").strip()
+            title = (web.get("title") or "").strip()
+            if not url.startswith(("http://", "https://")) or url in seen:
+                continue
+            domain, tag, tier, is_blocked = classify_domain_credibility(url)
+            if is_blocked or is_disallowed_domain(domain):
+                continue
+            seen.add(url)
+            sources.append(
+                SourceItem(
+                    title=(title or domain)[:140],
+                    url=url,
+                    domain=domain,
+                    snippet="Verified via Google Search grounding.",
+                    credibility_tag=tag if tier <= 2 else "Google Search Verified",
+                    tier=tier,
+                )
+            )
+    except Exception:
+        return []
+    return sources
+
+
+def build_timestamped_corrections(claims: list[dict], fallback_text: Optional[str] = None) -> list[dict]:
+    """Build chronologically ordered, paragraph-by-paragraph corrections ONLY for inaccurate/incomplete claims."""
+    ordered = sorted(claims, key=lambda c: _ts_to_seconds(c.get("timestamp_label", "")))
+    items: list[dict] = []
+    has_explicit_corr = any((c.get("correct_info") or "").strip() for c in ordered)
+
+    for c in ordered:
+        verdict = c.get("verdict", "Unverified")
+        corr = (c.get("correct_info") or "").strip()
+        if verdict in {"Incorrect", "Partially Correct"} or (verdict != "Correct" and corr):
+            text = corr or ("" if (fallback_text and not has_explicit_corr) else (c.get("explanation") or "").strip())
+            if not text:
+                continue
+            ts_raw = str(c.get("timestamp_label") or "").strip()
+            items.append(
+                CorrectionItem(
+                    timestamp_label=ts_raw,
+                    verdict=verdict if verdict in VERDICT_BADGES else "Partially Correct",
+                    claim_text=str(c.get("claim_text") or "").strip(),
+                    correction=text,
+                ).model_dump()
+            )
+    if not items and fallback_text:
+        for para in [p.strip() for p in re.split(r"\n{2,}", fallback_text) if p.strip()]:
+            ts_m = re.match(r"^\[(\d{1,3}:\d{2})\]\s*(?:\(([^)]+)\)\s*)?(.*)$", para)
+            ts = ts_m.group(1) if ts_m else ""
+            v = ts_m.group(2) if (ts_m and ts_m.group(2) in VERDICT_BADGES) else "Partially Correct"
+            body = ts_m.group(3) if ts_m else para
+            items.append(
+                CorrectionItem(
+                    timestamp_label=ts,
+                    verdict=v,
+                    claim_text="",
+                    correction=body,
+                ).model_dump()
+            )
+    return items
+
+
 def _extract_candidate_claims(text: str, title: str) -> list[tuple[str, str]]:
-    """Split text into (timestamp_label, claim_text) tuples."""
-    # Parse timestamp markers like [0:12] if present
-    chunks = re.split(r"(?<=[.!?])\s+|\n+", text)
+    """Group speech into cohesive paragraphs (used only by offline fallback)."""
+    raw_paras = [p.strip() for p in re.split(r"\n{2,}", text) if p.strip()]
+    if len(raw_paras) <= 1:
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+        raw_paras = []
+        buf: list[str] = []
+        for s in sentences:
+            buf.append(s)
+            if len(" ".join(buf)) >= 320 or len(buf) >= 3:
+                raw_paras.append(" ".join(buf))
+                buf = []
+        if buf:
+            raw_paras.append(" ".join(buf))
+
     candidates: list[tuple[str, str]] = []
     seen: set[str] = set()
+    last_sec = 0
 
-    for idx, raw in enumerate(chunks):
-        ts_match = re.search(r"\[(\d{1,2}:\d{2})\]", raw)
-        ts_label = ts_match.group(1) if ts_match else f"0:{(idx + 1) * 12:02d}"
-        cleaned = re.sub(r"\[\d{1,2}:\d{2}\]", "", raw).strip()
+    for idx, raw in enumerate(raw_paras):
+        ts_match = re.search(r"\[(\d{1,3}:\d{2})\]", raw)
+        if ts_match:
+            ts_label = ts_match.group(1)
+            last_sec = _ts_to_seconds(ts_label)
+        else:
+            est_sec = 0 if idx == 0 else max(last_sec + 25, idx * 25)
+            last_sec = est_sec
+            ts_label = f"{est_sec // 60}:{est_sec % 60:02d}"
+
+        cleaned = re.sub(r"\[\d{1,3}:\d{2}\]", "", raw).strip()
         cleaned = re.sub(r"\s+", " ", cleaned)
         if len(cleaned) < 16 or cleaned.startswith(("http://", "https://", "#")):
             continue
-        if len(cleaned) > 220:
-            cleaned = cleaned[:217] + "..."
+        if len(cleaned) > 600:
+            cleaned = cleaned[:597] + "..."
         if cleaned not in seen:
             seen.add(cleaned)
             candidates.append((ts_label, cleaned))
-        if len(candidates) >= 4:
+        if len(candidates) >= 5:
             break
 
     if not candidates:
-        candidates.append(("0:08", title))
+        candidates.append(("0:00", title))
     return candidates
 
 
-def _call_llm_json(prompt: str) -> Optional[dict]:
-    """Call the active LLM provider and parse a JSON object from its response."""
-    provider = get_active_ai_provider()
-    if provider == "grounded-fallback":
-        return None
+def _call_gemini_json(
+    prompt: str,
+    models: Optional[list[str]] = None,
+    temperature: float = 0.1,
+    endpoint_label: str = "llm:verify",
+) -> tuple[Optional[dict], list[SourceItem], str]:
+    """Call Gemini across working model fallback chain, logging every outbound API call."""
+    if not GEMINI_API_KEY:
+        return None, [], ""
 
-    try:
-        if provider == "gemini":
+    model_list = list(dict.fromkeys(models or GEMINI_FALLBACK_MODELS))
+    for model in model_list:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GEMINI_API_KEY}"
+
+        # Optional Google Search grounding ONLY when explicitly enabled in .env (avoids 429 quota waste)
+        if GEMINI_ENABLE_GOOGLE_SEARCH:
+            t0 = time.perf_counter()
+            try:
+                resp = requests.post(
+                    url,
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "tools": [{"google_search": {}}],
+                        "generationConfig": {"temperature": temperature},
+                    },
+                    timeout=45,
+                )
+                log_api_usage(endpoint_label, f"gemini:{model}:gsearch", resp.status_code, int((time.perf_counter() - t0) * 1000))
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    parsed = _parse_llm_json(_extract_gemini_text(payload))
+                    if parsed:
+                        return parsed, _extract_gemini_grounding_sources(payload), model
+            except Exception:
+                log_api_usage(endpoint_label, f"gemini:{model}:gsearch", 500, int((time.perf_counter() - t0) * 1000))
+
+        t0 = time.perf_counter()
+        try:
             resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}",
+                url,
                 json={
                     "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": temperature},
                 },
-                timeout=25,
+                timeout=45,
             )
             if resp.status_code == 200:
-                raw = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(raw)
+                parsed = _parse_llm_json(_extract_gemini_text(resp.json()))
+                if parsed:
+                    log_api_usage(endpoint_label, f"gemini:{model}", 200, int((time.perf_counter() - t0) * 1000))
+                    return parsed, [], model
+                log_api_usage(endpoint_label, f"gemini:{model}", 502, int((time.perf_counter() - t0) * 1000))
+            elif resp.status_code in {401, 403}:
+                log_api_usage(endpoint_label, f"gemini:{model}", resp.status_code, int((time.perf_counter() - t0) * 1000))
+                # Invalid API key — no point trying other Gemini models
+                return None, [], ""
+            else:
+                log_api_usage(endpoint_label, f"gemini:{model}", resp.status_code, int((time.perf_counter() - t0) * 1000))
+        except Exception:
+            log_api_usage(endpoint_label, f"gemini:{model}", 500, int((time.perf_counter() - t0) * 1000))
+            continue
 
-        if provider in {"groq", "openai"}:
-            endpoint = (
-                "https://api.groq.com/openai/v1/chat/completions"
-                if provider == "groq"
-                else "https://api.openai.com/v1/chat/completions"
-            )
-            api_key = GROQ_API_KEY if provider == "groq" else OPENAI_API_KEY
-            model = "llama-3.3-70b-versatile" if provider == "groq" else "gpt-4o-mini"
+    return None, [], ""
+
+
+def _call_gemini_grounded(prompt: str) -> tuple[Optional[dict], list[SourceItem]]:
+    """Backward-compatible wrapper returning (parsed_json, grounding_sources)."""
+    parsed, sources, _model = _call_gemini_json(prompt, endpoint_label="llm:verify")
+    return parsed, sources
+
+
+def _call_specific_llm_json(
+    provider: str,
+    prompt: str,
+    temperature: float = 0.1,
+    endpoint_label: str = "llm:verify",
+) -> Optional[dict]:
+    """Call a specific LLM provider ('gemini', 'openai', or 'groq'), log usage, and parse JSON."""
+    if provider == "gemini":
+        parsed, _sources, _model = _call_gemini_json(prompt, temperature=temperature, endpoint_label=endpoint_label)
+        return parsed
+
+    if provider in {"groq", "openai"}:
+        api_key = GROQ_API_KEY if provider == "groq" else OPENAI_API_KEY
+        if not api_key:
+            return None
+        endpoint = (
+            "https://api.groq.com/openai/v1/chat/completions"
+            if provider == "groq"
+            else "https://api.openai.com/v1/chat/completions"
+        )
+        model = "llama-3.3-70b-versatile" if provider == "groq" else OPENAI_MODEL
+        t0 = time.perf_counter()
+        try:
             resp = requests.post(
                 endpoint,
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                 json={
                     "model": model,
                     "response_format": {"type": "json_object"},
-                    "temperature": 0.2,
+                    "temperature": temperature,
                     "messages": [
                         {
                             "role": "system",
-                            "content": "You are FAXX, an objective, evidence-grounded fact-checker. Respond only in valid JSON.",
+                            "content": (
+                                "You are FAXX, a strict, evidence-honest fact-checker. "
+                                "Never invent URLs, never cite Wikipedia or DuckDuckGo, "
+                                "and lower confidence whenever evidence is weak. Respond ONLY in valid JSON."
+                            ),
                         },
                         {"role": "user", "content": prompt},
                     ],
                 },
-                timeout=25,
+                timeout=40,
             )
+            log_api_usage(endpoint_label, f"{provider}:{model}", resp.status_code, int((time.perf_counter() - t0) * 1000))
             if resp.status_code == 200:
                 raw = resp.json()["choices"][0]["message"]["content"]
-                return json.loads(raw)
-    except Exception:
-        return None
+                return _parse_llm_json(raw)
+        except Exception:
+            log_api_usage(endpoint_label, f"{provider}:{model}", 500, int((time.perf_counter() - t0) * 1000))
+            return None
     return None
 
 
-def _run_llm_pipeline(context: dict, category: str) -> Optional[dict]:
-    """Use LLM + tiered RAG search results to verify claims without fabricating URLs."""
-    extract_prompt = (
-        "Extract 1 to 4 statements from this social video context. "
-        "Classify each statement_type as FACTUAL CLAIM, FACT, OPINION, or PREDICTION, extract key entities, "
-        "estimate timestamp_label (like 0:08 from [0:08] markers if present), and write a concise search_query. "
-        "Return JSON:\n"
-        '{"claims": [{"claim_text": "...", "timestamp_label": "0:08", "statement_type": "FACTUAL CLAIM | FACT | OPINION | PREDICTION", "entities": ["..."], "search_query": "..."}]}\n\n'
-        f"Title: {context['title']}\nContent:\n{context['combined_text'][:3500]}"
+def _build_primary_prompt(context: dict, category: str) -> str:
+    """Stage 1 prompt: analyze the whole TTS transcript directly with strict anti-hallucination rules."""
+    return (
+        "You are FAXX, a rigorous, objective fact-checker.\n"
+        "Read the ENTIRE speech/transcript below carefully before answering.\n\n"
+        "STRICT ANTI-HALLUCINATION RULES:\n"
+        "- Check ONLY verifiable claims actually spoken in the transcript. Do NOT invent or misinterpret claims.\n"
+        "- IGNORE greetings, calls-to-action (e.g. 'subscribe', 'comment SECRET', 'follow for more'), hashtags, "
+        "rhetorical questions without assertions, and disclaimers (e.g. '3D animation', 'scenes simplified').\n"
+        "- For hypothetical 'What if...' scenarios, pure opinions, or future predictions, classify speculative parts as "
+        "'Unverified' — do NOT invent corrections for hypothetical fiction.\n"
+        "- Answer directly:\n"
+        "  1. Is this information Correct, Incorrect, Partially Correct, or Unverified?\n"
+        "  2. If Incorrect or Partially Correct, what is the exact correct news or verified factual information?\n"
+        "  3. List every verifiable factual claim with its timestamp (using [M:SS] markers from the transcript; if none exist, estimate chronologically).\n"
+        "  4. Provide concrete evidence_points (named official bodies, studies, regulations, dates, measurements) AND rate evidence_level ('strong' | 'moderate' | 'weak' | 'none').\n"
+        "  5. Give an honest confidence_score (0-100). If evidence is weak or missing, LOWER confidence_score (e.g. 25-55).\n"
+        "  6. Provide verified_sources ONLY for real, reputable URLs you are genuinely certain exist "
+        "(prefer clean official portals like https://www.who.int/health-topics/..., https://www.rbi.org.in/, "
+        "https://www.nasa.gov/, https://airandspace.si.edu/, https://www.intel.com/, https://www.faa.gov/ — "
+        "DO NOT guess deep article slugs that may 404). NEVER cite wikipedia.org, wikimedia.org, or duckduckgo.com. "
+        "If unsure of a URL, leave verified_sources or source_urls empty.\n\n"
+        "Return ONLY valid JSON matching this schema:\n"
+        "{\n"
+        '  "overall_verdict": "Correct | Partially Correct | Incorrect | Unverified",\n'
+        '  "confidence_score": 78,\n'
+        '  "evidence_level": "strong | moderate | weak | none",\n'
+        '  "context_score": 80,\n'
+        '  "claim_severity": "Low | Medium | High | Critical",\n'
+        '  "summary": "2-sentence crisp summary of what the video actually claims and the verdict",\n'
+        '  "correct_information": "Verified factual correction ONLY if Incorrect or Partially Correct, else null",\n'
+        '  "conflicting_sources_note": "string or null",\n'
+        '  "entities": ["key entity 1", "key entity 2"],\n'
+        '  "useful_insights": ["insight 1", "insight 2", "insight 3"],\n'
+        '  "trending_correlations": [{"topic": "Specific relevant topic matching this video", "category": "...", "why_connected": "...", "why_trending": "...", "trend_score": 82}],\n'
+        '  "verified_sources": [{"title": "Official source title", "url": "https://official-url"}],\n'
+        '  "claims": [\n'
+        '    {\n'
+        '      "claim_text": "Exact verifiable claim spoken in the video (cohesive paragraph/statement)",\n'
+        '      "timestamp_label": "0:12",\n'
+        '      "statement_type": "FACTUAL CLAIM | FACT | OPINION | PREDICTION",\n'
+        '      "verdict": "Correct | Partially Correct | Incorrect | Unverified",\n'
+        '      "confidence": 78,\n'
+        '      "evidence_level": "strong | moderate | weak | none",\n'
+        '      "evidence_points": ["Specific verifiable fact/agency/date 1", "Specific evidence 2"],\n'
+        '      "severity": "Low | Medium | High | Critical",\n'
+        '      "context_score": 80,\n'
+        '      "context_gap": "Missing nuance or caveat, or null",\n'
+        '      "entities": ["..."],\n'
+        '      "explanation": "Concise reasoning directly tied to this claim",\n'
+        '      "correct_info": "Verified factual correction ONLY if Incorrect or Partially Correct, else null",\n'
+        '      "source_urls": ["https://official-url"]\n'
+        '    }\n'
+        '  ]\n'
+        "}\n\n"
+        f"Category: {category}\n"
+        f"Video Title: {context['title']}\n"
+        f"Full Speech / Transcript:\n{context['combined_text'][:16000]}"
     )
-    extracted = _call_llm_json(extract_prompt)
-    raw_claims = (extracted or {}).get("claims") or []
-    if not raw_claims:
+
+
+def _build_critic_prompt(context: dict, draft: dict) -> str:
+    """Stage 2 prompt: independent skeptical auditor checks Stage 1 for misinterpretations, hallucinations, and overconfidence."""
+    return (
+        "You are an independent, skeptical senior fact-check editor auditing a draft fact-check report.\n"
+        "Compare the DRAFT REPORT carefully against the ORIGINAL TRANSCRIPT and your own verified knowledge.\n\n"
+        "AUDIT CHECKLIST:\n"
+        "1. Misinterpretation check: Did the draft twist what the speaker said, correct something NOT claimed, "
+        "or treat a CTA ('comment SECRET'), disclaimer ('3D animation'), or rhetorical question as a factual claim? Remove or fix it.\n"
+        "2. Accuracy check: Are every claim verdict, evidence_point, and correct_info factually accurate (dates, numbers, physics, medicine, institutions)? "
+        "Fix any factual mistakes or drop unsupported corrections.\n"
+        "3. Hypothetical/opinion check: If a claim is a 'What if...' scenario, opinion, or future prediction, mark it 'Unverified' (never 'Incorrect' unless a factual premise inside it is false).\n"
+        "4. Evidence & confidence check: If evidence_points are weak, vague, or uncertain, LOWER `confidence` and `confidence_score` honestly and set `evidence_level` to 'weak' or 'none'.\n"
+        "5. Source honesty check: Remove ANY URL that looks guessed, overly specific/likely to 404, or belongs to wikipedia.org, wikimedia.org, or duckduckgo.com. Keep only real, authoritative URLs.\n"
+        "6. Set `correct_info` to null on any claim whose verdict is 'Correct' or 'Unverified'. Ensure every 'Incorrect' or 'Partially Correct' claim has a clear, accurate `correct_info`.\n"
+        "7. Return the COMPLETE audited JSON in the exact same schema (plus an optional `critic_notes` string explaining briefly what you verified or tightened).\n\n"
+        f"Video Title: {context['title']}\n"
+        f"ORIGINAL TRANSCRIPT:\n{context['combined_text'][:12000]}\n\n"
+        f"DRAFT REPORT JSON:\n{json.dumps(draft, ensure_ascii=False)[:14000]}"
+    )
+
+
+def _run_llm_pipeline(context: dict, category: str) -> Optional[dict]:
+    """Direct whole-TTS verification: Stage 1 (Gemini -> OpenAI -> Groq) + Stage 2 Critic + Live URL validation + Confidence calibration."""
+    verify_prompt = _build_primary_prompt(context, category)
+
+    draft_data: Optional[dict] = None
+    grounding_sources: list[SourceItem] = []
+    used_provider = ""
+
+    # Stage 1: Gemini first (with working model fallback chain)
+    if GEMINI_API_KEY:
+        draft_data, grounding_sources = _call_gemini_grounded(verify_prompt)
+        if draft_data and draft_data.get("overall_verdict") in VERDICT_BADGES:
+            used_provider = "gemini"
+        else:
+            draft_data = None
+
+    # Fallback: OpenAI API (ChatGPT)
+    if draft_data is None and OPENAI_API_KEY:
+        draft_data = _call_specific_llm_json("openai", verify_prompt, endpoint_label="llm:verify")
+        if draft_data and draft_data.get("overall_verdict") in VERDICT_BADGES:
+            used_provider = "openai"
+        else:
+            draft_data = None
+
+    # Tertiary fallback: Groq if configured
+    if draft_data is None and GROQ_API_KEY:
+        draft_data = _call_specific_llm_json("groq", verify_prompt, endpoint_label="llm:verify")
+        if draft_data and draft_data.get("overall_verdict") in VERDICT_BADGES:
+            used_provider = "groq"
+        else:
+            draft_data = None
+
+    if not draft_data:
         return None
 
-    evidence_bundles = []
-    all_sources: list[SourceItem] = []
-    seen_urls: set[str] = set()
-    all_entities: list[str] = []
+    # Stage 2: Independent Skeptic Critic Pass (audits Stage 1 for misinterpretation, wrong corrections & overconfidence)
+    verdict_data = draft_data
+    critic_prompt = _build_critic_prompt(context, draft_data)
+    audited: Optional[dict] = None
+    if used_provider == "gemini":
+        critic_models = list(dict.fromkeys([GEMINI_CRITIC_MODEL, *GEMINI_FALLBACK_MODELS]))
+        audited, critic_g_sources, _cm = _call_gemini_json(
+            critic_prompt,
+            models=critic_models,
+            temperature=0.0,
+            endpoint_label="llm:critic",
+        )
+        if critic_g_sources:
+            grounding_sources.extend(critic_g_sources)
+    elif used_provider in {"openai", "groq"}:
+        audited = _call_specific_llm_json(used_provider, critic_prompt, temperature=0.0, endpoint_label="llm:critic")
 
-    for idx, item in enumerate(raw_claims[:4], start=1):
-        claim_text = str(item.get("claim_text", "")).strip()
-        query = str(item.get("search_query") or claim_text).strip()
+    if audited and audited.get("overall_verdict") in VERDICT_BADGES and isinstance(audited.get("claims"), list):
+        verdict_data = audited
+
+    # Stage 3a: Collect candidate source URLs (strictly blocking Wikipedia, DuckDuckGo, and DB-blocked domains)
+    candidate_sources: list[SourceItem] = []
+    seen_urls: set[str] = set()
+
+    def _add_candidate_url(url: str, title: str = "", snippet: str = "") -> None:
+        clean_url = (url or "").strip().rstrip("/")
+        if not clean_url.startswith(("http://", "https://")) or clean_url in seen_urls:
+            return
+        domain, tag, tier, is_blocked = classify_domain_credibility(clean_url)
+        if is_blocked or is_disallowed_domain(domain):
+            return
+        seen_urls.add(clean_url)
+        candidate_sources.append(
+            SourceItem(
+                title=(title or domain)[:140],
+                url=clean_url,
+                domain=domain,
+                snippet=(snippet or "AI-cited reference source (URL reachability verified).")[:260],
+                credibility_tag=tag,
+                tier=tier,
+            )
+        )
+
+    for src in grounding_sources:
+        norm = src.url.rstrip("/")
+        if norm not in seen_urls and not is_disallowed_domain(src.domain):
+            seen_urls.add(norm)
+            candidate_sources.append(src)
+
+    for vs in verdict_data.get("verified_sources") or []:
+        if isinstance(vs, dict):
+            _add_candidate_url(str(vs.get("url") or ""), str(vs.get("title") or ""))
+
+    for c in verdict_data.get("claims") or []:
+        if isinstance(c, dict):
+            for u in c.get("source_urls") or []:
+                _add_candidate_url(str(u))
+
+    # Stage 3b: Live HTTP reachability validation — drops dead/hallucinated 404 URLs
+    live_sources, _dropped_urls = validate_source_urls(candidate_sources)
+    # Deduplicate same-domain root URLs when a deeper live article URL from the same domain exists
+    by_domain: dict[str, list[SourceItem]] = {}
+    for s in live_sources:
+        by_domain.setdefault(s.domain, []).append(s)
+    all_sources: list[SourceItem] = []
+    for dom, items in by_domain.items():
+        has_deep = any(len(i.url.split("/", 3)) > 3 and i.url.split("/", 3)[3] for i in items)
+        for i in items:
+            is_root = len(i.url.split("/", 3)) <= 3 or not i.url.split("/", 3)[3]
+            if has_deep and is_root:
+                continue
+            all_sources.append(i)
+    all_sources.sort(key=lambda s: (s.tier, s.domain))
+    valid_url_map = {s.url: s for s in all_sources}
+    valid_url_norm_map = {s.url.rstrip("/"): s for s in all_sources}
+
+    # Stage 3c: Normalize claims & calibrate confidence strictly by live verified evidence
+    all_entities = [str(e).strip() for e in (verdict_data.get("entities") or []) if str(e).strip()][:8]
+    overall_ev_level = str(verdict_data.get("evidence_level") or "moderate").lower().strip()
+    if overall_ev_level not in VALID_EVIDENCE_LEVELS:
+        overall_ev_level = "moderate"
+
+    formatted_claims: list[dict] = []
+    all_evidence_points: list[str] = []
+
+    for idx, c in enumerate(verdict_data.get("claims") or []):
+        if not isinstance(c, dict):
+            continue
+        v: VerdictType = c.get("verdict") if c.get("verdict") in VERDICT_BADGES else verdict_data["overall_verdict"]
+        st: StatementType = c.get("statement_type") if c.get("statement_type") in VALID_STATEMENT_TYPES else "FACTUAL CLAIM"
+        claim_text = str(c.get("claim_text") or "").strip()
         if not claim_text:
             continue
-        entities = [str(e).strip() for e in (item.get("entities") or []) if str(e).strip()][:5]
-        for ent in entities:
+        sev: SeverityLevel = c.get("severity") if c.get("severity") in VALID_SEVERITIES else _detect_severity(claim_text, category, v)
+
+        claim_sources = []
+        seen_cs: set[str] = set()
+        for raw_u in c.get("source_urls") or []:
+            key = str(raw_u).strip().rstrip("/")
+            src_obj = valid_url_map.get(str(raw_u).strip()) or valid_url_norm_map.get(key)
+            if src_obj and src_obj.url not in seen_cs:
+                seen_cs.add(src_obj.url)
+                claim_sources.append(src_obj)
+        ev_points = [str(p).strip() for p in (c.get("evidence_points") or []) if str(p).strip()][:4]
+        all_evidence_points.extend(ev_points)
+
+        c_ev_level = str(c.get("evidence_level") or overall_ev_level).lower().strip()
+        if c_ev_level not in VALID_EVIDENCE_LEVELS:
+            c_ev_level = overall_ev_level
+
+        raw_c_conf = int(c.get("confidence", verdict_data.get("confidence_score", 60)))
+        c_conf = _calibrate_confidence(raw_c_conf, v, claim_sources, c_ev_level, ev_points)
+
+        explanation = str(c.get("explanation") or "").strip()
+        if ev_points and all(ep[:24].lower() not in explanation.lower() for ep in ev_points[:1]):
+            ev_line = "Evidence: " + " | ".join(ev_points[:3])
+            explanation = f"{explanation}\n{ev_line}".strip() if explanation else ev_line
+
+        correct_info = str(c.get("correct_info") or "").strip() or None
+        if v in {"Correct", "Unverified"}:
+            correct_info = None
+
+        ents = [str(e).strip() for e in (c.get("entities") or []) if str(e).strip()][:6]
+        for ent in ents:
             if ent not in all_entities:
                 all_entities.append(ent)
 
-        sources = search_evidence(query, max_results=3)
-        for src in sources:
-            if src.url not in seen_urls:
-                seen_urls.add(src.url)
-                all_sources.append(src)
-        evidence_bundles.append(
-            {
-                "index": idx,
-                "claim_text": claim_text,
-                "timestamp_label": str(item.get("timestamp_label") or f"0:{idx * 12:02d}"),
-                "statement_type": str(item.get("statement_type") or "FACTUAL CLAIM"),
-                "entities": entities,
-                "evidence": [
-                    {"title": s.title, "url": s.url, "tier": s.tier, "credibility": s.credibility_tag, "snippet": s.snippet}
-                    for s in sources
-                ],
-            }
-        )
-
-    if not evidence_bundles:
-        return None
-
-    verify_prompt = (
-        "Evaluate the video claims strictly using the retrieved evidence below. Do NOT invent any URLs. "
-        "Assign overall_verdict as one of exactly: "
-        '"Correct", "Partially Correct", "Incorrect", or "Unverified".\n'
-        "- Use Unverified for predictions, opinions, or claims lacking sufficient reliable evidence.\n"
-        "- Assign context_score (0-100: 100 = full context, <50 = missing critical caveats/conditions).\n"
-        "- Assign claim_severity as Low, Medium, High, or Critical.\n"
-        "- If overall_verdict is Correct: populate useful_insights (3 sharp insights) and correct_information as null.\n"
-        "- If overall_verdict is Incorrect or Partially Correct: populate correct_information with verified facts.\n"
-        "Return JSON matching:\n"
-        "{\n"
-        '  "overall_verdict": "Correct | Partially Correct | Incorrect | Unverified",\n'
-        '  "confidence_score": 85,\n'
-        '  "context_score": 80,\n'
-        '  "claim_severity": "Low | Medium | High | Critical",\n'
-        '  "summary": "2-sentence crisp summary",\n'
-        '  "correct_information": "string or null",\n'
-        '  "conflicting_sources_note": "string or null",\n'
-        '  "useful_insights": ["insight 1", "insight 2", "insight 3"],\n'
-        '  "trending_correlations": [{"topic": "...", "category": "...", "why_connected": "...", "why_trending": "...", "trend_score": 88}],\n'
-        '  "claims": [{"claim_text": "...", "timestamp_label": "0:08", "statement_type": "FACTUAL CLAIM | FACT | OPINION | PREDICTION", "verdict": "Correct | Partially Correct | Incorrect | Unverified", "confidence": 85, "severity": "Low | Medium | High | Critical", "context_score": 80, "context_gap": "string or null", "entities": ["..."], "explanation": "...", "correct_info": "string or null", "source_urls": ["exact url from evidence"]}]\n'
-        "}\n\n"
-        f"Category: {category}\nVideo Title: {context['title']}\nEvidence:\n{json.dumps(evidence_bundles, ensure_ascii=False)}"
-    )
-    verdict_data = _call_llm_json(verify_prompt)
-    if not verdict_data or verdict_data.get("overall_verdict") not in VERDICT_BADGES:
-        return None
-
-    valid_url_map = {s.url: s for s in all_sources}
-    formatted_claims: list[dict] = []
-    valid_types = {"FACTUAL CLAIM", "FACT", "OPINION", "PREDICTION"}
-    valid_sev = {"Low", "Medium", "High", "Critical"}
-
-    for idx, c in enumerate(verdict_data.get("claims", [])):
-        v = c.get("verdict") if c.get("verdict") in VERDICT_BADGES else verdict_data["overall_verdict"]
-        st = c.get("statement_type") if c.get("statement_type") in valid_types else "FACTUAL CLAIM"
-        sev = c.get("severity") if c.get("severity") in valid_sev else _detect_severity(c.get("claim_text", ""), category, v)
-        claim_sources = [valid_url_map[u].model_dump() for u in c.get("source_urls", []) if u in valid_url_map]
-        if not claim_sources:
-            claim_sources = [s.model_dump() for s in all_sources[:2]]
-        ents = [str(e) for e in (c.get("entities") or [])][:6]
         formatted_claims.append(
             ClaimResult(
-                claim_text=c.get("claim_text", context["title"]),
-                timestamp_label=c.get("timestamp_label", f"0:{(idx + 1) * 12:02d}"),
+                claim_text=claim_text,
+                timestamp_label=str(c.get("timestamp_label") or "").strip(),
                 statement_type=st,
                 verdict=v,
-                confidence=min(98, max(35, int(c.get("confidence", verdict_data.get("confidence_score", 80))))),
+                confidence=c_conf,
                 severity=sev,
-                context_score=min(100, max(10, int(c.get("context_score", verdict_data.get("context_score", 80))))),
+                context_score=min(100, max(10, int(c.get("context_score", verdict_data.get("context_score", 75))))),
                 context_gap=c.get("context_gap"),
                 entities=ents,
-                explanation=c.get("explanation", ""),
-                correct_info=c.get("correct_info"),
-                sources=[SourceItem(**s) for s in claim_sources],
+                explanation=explanation,
+                correct_info=correct_info,
+                sources=claim_sources,
             ).model_dump()
         )
 
-    correlations = [
-        TrendingCorrelation(
-            topic=tc.get("topic", f"{category} Viral Claims"),
-            category=tc.get("category", category),
-            why_connected=tc.get("why_connected", "Related to ongoing viral discussions."),
-            why_trending=tc.get("why_trending") or tc.get("why_connected", "High verification volume on FAXX."),
-            trend_score=min(99, max(50, int(tc.get("trend_score", 82)))),
-        ).model_dump()
-        for tc in verdict_data.get("trending_correlations", [])[:3]
-    ]
+    formatted_claims.sort(key=lambda c: _ts_to_seconds(c.get("timestamp_label", "")))
 
     overall_verdict: VerdictType = verdict_data["overall_verdict"]
-    confidence = min(98, max(40, int(verdict_data.get("confidence_score", 82))))
-    overall_sev = verdict_data.get("claim_severity") if verdict_data.get("claim_severity") in valid_sev else _detect_severity(context["combined_text"], category, overall_verdict)
+    if formatted_claims and all(c["verdict"] == "Unverified" for c in formatted_claims) and overall_verdict != "Unverified":
+        overall_verdict = "Unverified"
+
+    raw_overall_conf = int(verdict_data.get("confidence_score", 65))
+    confidence = _calibrate_confidence(raw_overall_conf, overall_verdict, all_sources, overall_ev_level, all_evidence_points)
+    overall_sev = (
+        verdict_data.get("claim_severity")
+        if verdict_data.get("claim_severity") in VALID_SEVERITIES
+        else _detect_severity(context["combined_text"], category, overall_verdict)
+    )
+
+    correlations = [
+        TrendingCorrelation(
+            topic=tc.get("topic", f"{category} Verification"),
+            category=tc.get("category", category),
+            why_connected=tc.get("why_connected", "Related to the claims in this video."),
+            why_trending=tc.get("why_trending") or tc.get("why_connected", "Related topic."),
+            trend_score=min(99, max(50, int(tc.get("trend_score", 80)))),
+        ).model_dump()
+        for tc in (verdict_data.get("trending_correlations") or [])[:3]
+        if isinstance(tc, dict)
+    ]
+
+    top_corr = str(verdict_data.get("correct_information") or "").strip() or None
+    if overall_verdict in {"Correct", "Unverified"} and not any(c.get("correct_info") for c in formatted_claims):
+        top_corr = None
+
+    corrections = build_timestamped_corrections(formatted_claims, top_corr)
+    formatted_correct_info = (
+        "\n\n".join(
+            f"[{item['timestamp_label']}] ({item['verdict']}) {item['correction']}"
+            if item.get("timestamp_label")
+            else f"({item['verdict']}) {item['correction']}"
+            for item in corrections
+        )
+        if corrections
+        else top_corr
+    )
+
+    conflict_note = str(verdict_data.get("conflicting_sources_note") or "").strip() or None
+    if not all_sources:
+        low_ev_note = "No live external source URLs could be verified for this check; confidence has been lowered accordingly."
+        conflict_note = f"{conflict_note} {low_ev_note}".strip() if conflict_note else low_ev_note
 
     return {
+        "ai_mode": used_provider,
         "overall_verdict": overall_verdict,
         "confidence_score": confidence,
-        "evidence_strength": _compute_evidence_strength(confidence, all_sources),
-        "context_score": min(100, max(10, int(verdict_data.get("context_score", 80)))),
+        "evidence_strength": _compute_evidence_strength(confidence, all_sources, overall_ev_level),
+        "context_score": min(100, max(10, int(verdict_data.get("context_score", 75)))),
         "claim_severity": overall_sev,
-        "summary": verdict_data.get("summary", ""),
-        "correct_information": verdict_data.get("correct_information"),
-        "conflicting_sources_note": verdict_data.get("conflicting_sources_note"),
-        "entities": all_entities or _extract_entities(context["combined_text"]),
-        "useful_insights": verdict_data.get("useful_insights", [])[:4],
+        "summary": str(verdict_data.get("summary") or "").strip(),
+        "correct_information": formatted_correct_info,
+        "corrections": corrections,
+        "conflicting_sources_note": conflict_note,
+        "entities": all_entities[:8] or _extract_entities(context["combined_text"]),
+        "useful_insights": [str(i).strip() for i in (verdict_data.get("useful_insights") or []) if str(i).strip()][:4],
         "trending_correlations": correlations,
         "claims": formatted_claims,
         "sources": [s.model_dump() for s in all_sources],
@@ -385,88 +856,52 @@ def _run_llm_pipeline(context: dict, category: str) -> Optional[dict]:
 
 
 def _run_grounded_fallback(context: dict, category: str) -> dict:
-    """Deterministic + live tiered Wikipedia/DuckDuckGo fallback when no LLM API key is configured."""
+    """Honest offline fallback when AI APIs are unreachable or unconfigured (no Wikipedia, no DuckDuckGo, no RAG)."""
     combined = context["combined_text"]
     lowered = combined.lower()
     claims_pairs = _extract_candidate_claims(combined, context["title"])
     all_entities = _extract_entities(combined)
 
-    all_sources: list[SourceItem] = []
-    seen_urls: set[str] = set()
     claim_results: list[dict] = []
-
     hype_hits = [p for p in HYPE_MYTH_PATTERNS if p in lowered]
-    caveat_hits = [p for p in PARTIAL_CAVEAT_PATTERNS if p in lowered]
 
     for ts_label, c_text in claims_pairs:
-        query = re.sub(r"[^A-Za-z0-9\s]", " ", c_text).strip()
-        query = " ".join(query.split()[:8]) or context["title"]
-        sources = search_evidence(query, max_results=3)
-        for s in sources:
-            if s.url not in seen_urls:
-                seen_urls.add(s.url)
-                all_sources.append(s)
-
         c_lower = c_text.lower()
         statement_type = _detect_statement_type(c_text)
         claim_entities = _extract_entities(c_text) or all_entities[:3]
 
-        if statement_type in {"PREDICTION", "OPINION"} and not (any(p in c_lower for p in HYPE_MYTH_PATTERNS)):
+        if statement_type in {"PREDICTION", "OPINION"} and not any(p in c_lower for p in HYPE_MYTH_PATTERNS):
             c_verdict: VerdictType = "Unverified"
-            c_conf = 62
-            c_ctx = 55
+            c_conf = 35
+            c_ctx = 50
             c_gap = (
                 "Future prediction cannot be proven true or false yet."
                 if statement_type == "PREDICTION"
                 else "Statement expresses a personal opinion rather than an empirically checkable fact."
             )
             explanation = (
-                f"Classified as {statement_type}: sufficient empirical evidence does not exist to prove or disprove this statement definitively."
+                f"Classified as {statement_type}: sufficient verifiable evidence does not exist to confirm or refute this statement."
             )
             correct_info = None
         elif any(p in c_lower for p in HYPE_MYTH_PATTERNS) or hype_hits:
             c_verdict = "Incorrect"
-            c_conf = 90
+            c_conf = 52
             c_ctx = 25
-            c_gap = "Sensational miracle phrasing omits clinical, regulatory, or scientific evidence."
+            c_gap = "Sensational miracle phrasing without clinical, scientific, or official backing (AI API unreachable for full citation check)."
             explanation = (
-                "This statement uses sensational or miracle-claim phrasing without backing from peer-reviewed or official advisories."
+                "This statement uses sensational miracle-claim phrasing lacking peer-reviewed or official advisory backing."
             )
             correct_info = (
-                sources[0].snippet
-                if sources and sources[0].snippet
-                else "Verified guidelines recommend relying on evidence-based, clinically or officially documented facts rather than overnight shortcuts."
+                "Rely on clinically, scientifically, or officially verified guidance rather than miracle or overnight-cure claims."
             )
-        elif any(p in c_lower for p in PARTIAL_CAVEAT_PATTERNS) or caveat_hits:
-            c_verdict = "Partially Correct"
-            c_conf = 82
-            c_ctx = 48
-            c_gap = "Absolute framing ('always', 'never', 'every') leaves out key conditions and exceptions."
-            explanation = (
-                "The claim touches on a real topic, but absolute framing leaves out important context and conditions."
-            )
-            correct_info = (
-                sources[0].snippet
-                if sources and sources[0].snippet
-                else "Context matters: outcomes typically vary based on conditions, dosage, or official eligibility criteria."
-            )
-        elif sources:
-            c_verdict = "Correct"
-            c_conf = 86 if sources[0].tier <= 2 else 79
-            c_ctx = 88
-            c_gap = None
-            explanation = (
-                f"Retrieved Tier-{sources[0].tier} reference from {sources[0].domain} aligns with the core subject discussed in this clip."
-            )
-            correct_info = None
         else:
             c_verdict = "Unverified"
-            c_conf = 52
-            c_ctx = 50
-            c_gap = "Insufficient external evidence retrieved to confirm or refute this claim."
+            c_conf = 32
+            c_ctx = 45
+            c_gap = "AI verification APIs were unreachable, so no verified evidence could be retrieved."
             explanation = (
-                "Unable to verify: no reliable matching external sources were retrieved automatically. "
-                "Try adding an API key in .env or cross-checking primary official portals."
+                "Unable to verify: Gemini and OpenAI APIs could not complete verification right now. "
+                "Confidence is intentionally lowered due to missing evidence."
             )
             correct_info = None
 
@@ -484,113 +919,98 @@ def _run_grounded_fallback(context: dict, category: str) -> dict:
                 entities=claim_entities,
                 explanation=explanation,
                 correct_info=correct_info,
-                sources=sources,
+                sources=[],
             ).model_dump()
         )
 
     verdicts = [c["verdict"] for c in claim_results]
     if "Incorrect" in verdicts:
         overall: VerdictType = "Incorrect" if verdicts.count("Incorrect") >= len(verdicts) / 2 else "Partially Correct"
-    elif "Partially Correct" in verdicts:
-        overall = "Partially Correct"
-    elif all(v == "Unverified" for v in verdicts):
-        overall = "Unverified"
-    elif "Unverified" in verdicts and "Correct" in verdicts:
-        overall = "Partially Correct"
     else:
-        overall = "Correct"
+        overall = "Unverified"
 
     avg_ctx = round(sum(c["context_score"] for c in claim_results) / max(1, len(claim_results)))
-    conflicting_note = None
-    if len(set(verdicts)) > 1:
-        conflicting_note = (
-            "Individual claims in this video received mixed verdicts across timestamps; review the Claim-Level Timeline below."
-        )
-
-    if overall == "Correct":
+    if overall == "Unverified":
         summary = (
-            f"The primary claims in '{context['title']}' align with retrieved reference material in the {category} domain."
+            f"Unable to verify '{context['title']}' because no AI verification API returned a valid response. "
+            "Confidence is lowered until verified evidence is available."
         )
         correct_information = None
         useful_insights = [
-            f"Core takeaway holds up against available {category} reference sources.",
-            "Always check the publication date of any cited study or announcement before sharing.",
-            f"This topic connects directly with current high-engagement {category} conversations on FAXX.",
-        ]
-    elif overall == "Unverified":
-        summary = (
-            f"Insufficient verifiable evidence was found to conclusively confirm or refute '{context['title']}'. "
-            "FAXX marks speculative predictions, opinions, or undocumented claims as Unverified."
-        )
-        correct_information = None
-        useful_insights = [
-            "Predictions and emerging claims should not be forced into True/False without primary evidence.",
-            "Monitor official announcements or peer-reviewed updates as new evidence becomes available.",
+            "Check that GEMINI_API_KEY or OPENAI_API_KEY has active quota in the Admin Dashboard.",
+            "Claims without verified sources are marked Unverified with low confidence instead of guessing.",
         ]
     else:
         summary = (
-            f"This {context['platform']} video contains exaggerated or incomplete {category} framing and should not be taken at face value without context."
+            f"This {context['platform']} video uses sensational {category} miracle phrasing that contradicts standard evidence-based guidance."
         )
-        snippet_fact = all_sources[0].snippet if all_sources and all_sources[0].snippet else ""
         correct_information = (
-            snippet_fact
-            or f"Verified {category} guidance emphasizes nuance and primary institutional evidence over viral absolute claims."
+            f"Verified {category} guidance relies on peer-reviewed research and official institutions rather than miracle or overnight claims."
         )
         useful_insights = [
-            f"Why it spreads: short-form {context['platform']} clips compress complex {category} topics into bold hooks.",
-            "Compare specific statistics or medical/financial promises against official portals before acting.",
+            "Be cautious of claims promising instant cures, guaranteed returns, or overnight results.",
+            "Re-run when Gemini/OpenAI API connectivity is restored for full evidence citations.",
         ]
 
+    primary_entity = all_entities[0] if all_entities else context["title"][:42]
     correlations = [
         TrendingCorrelation(
-            topic=f"{category} Viral Fact-Checks",
+            topic=f"{primary_entity} — Verification",
             category=category,
-            why_connected=f"High volume of short-form videos making rapid {category.lower()} claims.",
-            why_trending=f"Spikes in user-submitted {category.lower()} clips seeking rapid verification.",
-            trend_score=84,
-        ).model_dump(),
-        TrendingCorrelation(
-            topic="Short-Form Myth Busting",
-            category="General & Viral",
-            why_connected="Viewers increasingly verify Reels/Shorts before reposting.",
-            why_trending="Growing demand for transparent, timestamped claim verification.",
-            trend_score=78,
-        ).model_dump(),
+            why_connected=f"Directly relates to {primary_entity} discussed in this video.",
+            why_trending="Pending live AI verification.",
+            trend_score=65,
+        ).model_dump()
     ]
 
-    confidence = 82 if (all_sources and overall != "Unverified") else (62 if overall == "Unverified" else 68)
+    claim_results.sort(key=lambda c: _ts_to_seconds(c.get("timestamp_label", "")))
+    corrections = build_timestamped_corrections(claim_results, correct_information)
+    if corrections:
+        correct_information = "\n\n".join(
+            f"[{item['timestamp_label']}] ({item['verdict']}) {item['correction']}"
+            if item.get("timestamp_label")
+            else f"({item['verdict']}) {item['correction']}"
+            for item in corrections
+        )
+
+    confidence = 48 if overall == "Incorrect" else 34
     overall_sev = _detect_severity(combined, category, overall)
 
     return {
+        "ai_mode": "grounded-fallback",
         "overall_verdict": overall,
         "confidence_score": confidence,
-        "evidence_strength": _compute_evidence_strength(confidence, all_sources),
+        "evidence_strength": "Low",
         "context_score": avg_ctx,
         "claim_severity": overall_sev,
         "summary": summary,
         "correct_information": correct_information,
-        "conflicting_sources_note": conflicting_note,
+        "corrections": corrections,
+        "conflicting_sources_note": "No live external evidence retrieved because AI verification APIs were unavailable.",
         "entities": all_entities,
         "useful_insights": useful_insights,
         "trending_correlations": correlations,
         "claims": claim_results,
-        "sources": [s.model_dump() for s in all_sources],
+        "sources": [],
     }
 
 
 def analyze_video_fact_check(context: dict) -> dict:
-    """Run full SRS verification pipeline and return a VideoCheckResponse-ready dict."""
+    """Run full verification pipeline and return a VideoCheckResponse-ready dict."""
     category = detect_category(f"{context['title']} {context['combined_text']}")
     ai_mode = get_active_ai_provider()
 
     result = _run_llm_pipeline(context, category) if ai_mode != "grounded-fallback" else None
-    if result is None:
+    if result is not None and result.get("ai_mode"):
+        ai_mode = result["ai_mode"]
+    elif result is None:
         ai_mode = "grounded-fallback"
         result = _run_grounded_fallback(context, category)
 
     overall_verdict: VerdictType = result["overall_verdict"]
     now = datetime.now(timezone.utc).isoformat()
-    excerpt = context["combined_text"][:460] + ("..." if len(context["combined_text"]) > 460 else "")
+    clean_transcript = re.sub(r"\[\d{1,3}:\d{2}\]\s*", "", context["combined_text"]).strip()
+    excerpt = re.sub(r"[ \t]+", " ", clean_transcript)[:16000]
 
     return {
         "id": uuid.uuid4().hex[:10],
@@ -612,6 +1032,7 @@ def analyze_video_fact_check(context: dict) -> dict:
         "summary": result["summary"],
         "useful_insights": result["useful_insights"],
         "correct_information": result.get("correct_information"),
+        "corrections": result.get("corrections", []),
         "conflicting_sources_note": result.get("conflicting_sources_note"),
         "entities": result.get("entities", []),
         "trending_correlations": result["trending_correlations"],

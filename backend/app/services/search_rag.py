@@ -1,22 +1,141 @@
-"""Live tiered web evidence retrieval (RAG) returning strictly real, verifiable URLs."""
+"""Source domain classification, blocklist enforcement, and live URL reachability validation.
+
+No external RAG scraping (no Wikipedia, no DuckDuckGo, no RSS). Verification relies directly
+on the AI chatbot API(s), and this module validates/classifies the URLs the AI cites.
+"""
 
 from __future__ import annotations
 
-import re
+import concurrent.futures
 from urllib.parse import urlparse
-import requests
-import wikipedia
 
-from app.config import GOOGLE_FACT_CHECK_API_KEY, TAVILY_API_KEY
+import requests
+
 from app.database import get_domain_policy
 from app.models import SourceItem
+
+DISALLOWED_DOMAINS = (
+    "wikipedia.org",
+    "wikimedia.org",
+    "wiktionary.org",
+    "duckduckgo.com",
+)
+
+TIER_1_DOMAINS = (
+    "who.int",
+    "cdc.gov",
+    "nih.gov",
+    "nasa.gov",
+    "nist.gov",
+    "faa.gov",
+    "fda.gov",
+    "rbi.org.in",
+    "pib.gov.in",
+    "npci.org.in",
+    "sec.gov",
+    "energy.gov",
+    "noaa.gov",
+    "esa.int",
+    "isro.gov.in",
+    "defense.gov",
+    "pentagon.mil",
+    "airandspace.si.edu",
+    "si.edu",
+    "icmr.gov.in",
+    "mohfw.gov.in",
+    "unesco.org",
+    "un.org",
+    "worldbank.org",
+    "imf.org",
+    "abs.gov.au",
+    "ons.gov.uk",
+    "statcan.gc.ca",
+    "census.gov",
+    "fai.org",
+    "gmc.bt",
+    "nsb.gov.bt",
+    "europa.eu",
+    "pubmed",
+    "nature.com",
+    "sciencedirect",
+    "ieee.org",
+    "nejm.org",
+    "thelancet.com",
+    "arxiv.org",
+    "science.org",
+    "intel.com",
+    "amd.com",
+    "apple.com",
+    "support.apple.com",
+    "microsoft.com",
+    "ecfr.gov",
+    "federalregister.gov",
+    "congress.gov",
+    "supremecourt.gov",
+    "sci.gov.in",
+)
+
+TIER_2_DOMAINS = (
+    "reuters.com",
+    "apnews.com",
+    "bbc.com",
+    "bbc.co.uk",
+    "thehindu.com",
+    "indianexpress.com",
+    "snopes.com",
+    "altnews.in",
+    "politifact.com",
+    "factcheck.org",
+    "boomlive.in",
+    "afp.com",
+    "dw.com",
+    "npr.org",
+    "pbs.org",
+    "economist.com",
+    "ft.com",
+    "nytimes.com",
+    "washingtonpost.com",
+    "theguardian.com",
+    "scientificamerican.com",
+    "nationalgeographic.com",
+    "britannica.com",
+    "mayoclinic.org",
+    "clevelandclinic.org",
+    "webmd.com",
+    "healthline.com",
+    "arstechnica.com",
+    "tomshardware.com",
+    "anandtech.com",
+    "smithsonianmag.com",
+    "space.com",
+    "ndtv.com",
+    "livemint.com",
+    "business-standard.com",
+    "economictimes.indiatimes.com",
+    "hindustantimes.com",
+)
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+
+def is_disallowed_domain(domain: str) -> bool:
+    """Return True if domain belongs to Wikipedia or DuckDuckGo ecosystems."""
+    lowered = (domain or "").lower().strip()
+    return any(blocked in lowered for blocked in DISALLOWED_DOMAINS)
 
 
 def classify_domain_credibility(url: str) -> tuple[str, str, int, bool]:
     """Return (domain, credibility_tag, tier, is_blocked) using DB policy + domain heuristics."""
-    domain = (urlparse(url).hostname or "").lower().replace("www.", "")
+    parsed = urlparse((url or "").strip())
+    domain = (parsed.hostname or "").lower().replace("www.", "")
     if not domain:
         return "web", "Web Source", 3, False
+
+    if is_disallowed_domain(domain):
+        return domain, "Blocked Source", 3, True
 
     policy = get_domain_policy(domain)
     if policy:
@@ -24,229 +143,77 @@ def classify_domain_credibility(url: str) -> tuple[str, str, int, bool]:
             return domain, "Blocked Source", 3, True
         return domain, policy.get("source_type") or "Trusted Source", int(policy.get("tier") or 2), False
 
-    if any(
-        d in domain
-        for d in ("who.int", "cdc.gov", "nih.gov", "nasa.gov", "nist.gov", "rbi.org.in", "pib.gov.in", "npci.org.in", "sec.gov", "energy.gov")
-    ) or domain.endswith((".gov", ".gov.in", ".mil")):
-        return domain, "Official / Gov", 1, False
-
-    if any(d in domain for d in ("pubmed", "nature.com", "sciencedirect", "ieee.org", "nejm.org", "thelancet.com", "arxiv.org")) or domain.endswith(
-        (".edu", ".ac.in")
+    if any(d in domain for d in TIER_1_DOMAINS) or domain.endswith(
+        (".gov", ".gov.in", ".gov.au", ".gov.uk", ".gov.sg", ".gov.nz", ".gc.ca", ".mil", ".edu", ".edu.au", ".ac.in", ".ac.uk", ".int")
     ):
-        return domain, "Research / Academic", 1, False
+        tag = "Research / Academic" if (
+            any(d in domain for d in ("pubmed", "nature.com", "sciencedirect", "ieee.org", "nejm.org", "thelancet.com", "arxiv.org", "science.org"))
+            or domain.endswith((".edu", ".edu.au", ".ac.in", ".ac.uk"))
+        ) else "Official / Institutional"
+        return domain, tag, 1, False
 
-    if any(
-        d in domain
-        for d in (
-            "reuters.com",
-            "apnews.com",
-            "bbc.com",
-            "thehindu.com",
-            "indianexpress.com",
-            "snopes.com",
-            "altnews.in",
-            "politifact.com",
-            "factcheck.org",
-            "boomlive.in",
-        )
-    ):
+    if any(d in domain for d in TIER_2_DOMAINS):
         return domain, "Trusted News / Fact-Check", 2, False
-
-    if "wikipedia.org" in domain:
-        return domain, "Encyclopedia", 3, False
 
     return domain, "Web Source", 3, False
 
 
-def _search_google_fact_check(query: str, max_results: int = 3) -> list[SourceItem]:
-    """Query Google Fact Check Tools API (v1alpha1/claims:search) when API key is configured."""
-    if not GOOGLE_FACT_CHECK_API_KEY:
-        return []
+def _check_single_url_live(item: SourceItem) -> tuple[SourceItem, bool, str]:
+    """Verify an AI-cited URL is actually reachable (filters out hallucinated 404/dead links)."""
+    if is_disallowed_domain(item.domain):
+        return item, False, "disallowed_domain"
+
+    headers = {"User-Agent": _BROWSER_UA, "Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
     try:
-        resp = requests.get(
-            "https://factchecktools.googleapis.com/v1alpha1/claims:search",
-            params={"query": query, "key": GOOGLE_FACT_CHECK_API_KEY, "pageSize": max_results},
-            timeout=8,
-        )
-        if resp.status_code != 200:
-            return []
-        claims = resp.json().get("claims") or []
-        items: list[SourceItem] = []
-        for entry in claims:
-            claim_text = (entry.get("text") or "").strip()
-            for review in entry.get("claimReview") or []:
-                url = (review.get("url") or "").strip()
-                if not url.startswith(("http://", "https://")):
-                    continue
-                domain, tag, tier, is_blocked = classify_domain_credibility(url)
-                if is_blocked:
-                    continue
-                pub_name = ((review.get("publisher") or {}).get("name") or domain).strip()
-                rating = (review.get("textualRating") or "").strip()
-                title = (review.get("title") or f"{pub_name}: {rating or claim_text}")[:140]
-                snippet = f"Rating: {rating}. Claim: {claim_text}" if rating else claim_text
-                pub_date = (review.get("reviewDate") or entry.get("claimDate") or "")[:10] or None
-                items.append(
-                    SourceItem(
-                        title=title,
-                        url=url,
-                        domain=domain,
-                        snippet=snippet[:260],
-                        credibility_tag="Trusted News / Fact-Check" if tier > 2 else tag,
-                        tier=min(tier, 2),
-                        published_date=pub_date,
-                    )
-                )
-        return items[:max_results]
+        resp = requests.head(item.url, headers=headers, allow_redirects=True, timeout=4)
+        code = resp.status_code
+        if code in {405, 403, 400, 406, 503}:
+            resp = requests.get(item.url, headers=headers, allow_redirects=True, timeout=5, stream=True)
+            code = resp.status_code
+            resp.close()
+
+        if 200 <= code < 400:
+            # Verify redirect did not land on a disallowed domain
+            final_host = (urlparse(resp.url).hostname or "").lower()
+            if is_disallowed_domain(final_host):
+                return item, False, "redirected_disallowed"
+            return item, True, f"http_{code}"
+
+        # Known reputable Tier 1/2 sites frequently block automated HEAD/GET with 403/401/429
+        if code in {401, 403, 429} and item.tier <= 2:
+            return item, True, f"bot_gated_{code}"
+
+        # 404 / 410 / 5xx on unknown domains = dead/hallucinated URL
+        return item, False, f"http_{code}"
+    except requests.exceptions.ConnectionError:
+        return item, False, "connection_error"
+    except requests.exceptions.Timeout:
+        # Don't harshly drop slow official Tier 1 portals on timeout, mark cautiously
+        if item.tier == 1:
+            return item, True, "timeout_tier1"
+        return item, False, "timeout"
     except Exception:
-        return []
+        return item, False, "error"
 
 
-def _search_tavily(query: str, max_results: int = 4) -> list[SourceItem]:
-    """Query Tavily Search API when TAVILY_API_KEY is configured."""
-    if not TAVILY_API_KEY:
-        return []
-    try:
-        resp = requests.post(
-            "https://api.tavily.com/search",
-            json={
-                "api_key": TAVILY_API_KEY,
-                "query": query,
-                "search_depth": "basic",
-                "max_results": max_results,
-            },
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        items: list[SourceItem] = []
-        for res in data.get("results", []):
-            url = (res.get("url") or "").strip()
-            if not url.startswith(("http://", "https://")):
-                continue
-            domain, tag, tier, is_blocked = classify_domain_credibility(url)
-            if is_blocked:
-                continue
-            items.append(
-                SourceItem(
-                    title=(res.get("title") or domain)[:140],
-                    url=url,
-                    domain=domain,
-                    snippet=(res.get("content") or "")[:260],
-                    credibility_tag=tag,
-                    tier=tier,
-                    published_date=(res.get("published_date") or "")[:10] or None,
-                )
-            )
-        return items
-    except Exception:
-        return []
+def validate_source_urls(sources: list[SourceItem]) -> tuple[list[SourceItem], list[str]]:
+    """Concurrently verify AI-cited URLs and return (live_sources, dropped_urls)."""
+    if not sources:
+        return [], []
+
+    live: list[SourceItem] = []
+    dropped: list[str] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(sources))) as pool:
+        results = list(pool.map(_check_single_url_live, sources))
+
+    for item, is_live, _reason in results:
+        if is_live:
+            live.append(item)
+        else:
+            dropped.append(item.url)
+    return live, dropped
 
 
-def _search_wikipedia(query: str, max_results: int = 2) -> list[SourceItem]:
-    """Query Wikipedia search + summary API as a clean zero-key factual baseline."""
-    items: list[SourceItem] = []
-    try:
-        titles = wikipedia.search(query, results=max_results)
-        for title in titles:
-            try:
-                page = wikipedia.page(title, auto_suggest=False)
-                domain, tag, tier, is_blocked = classify_domain_credibility(page.url)
-                if is_blocked:
-                    continue
-                items.append(
-                    SourceItem(
-                        title=page.title[:140],
-                        url=page.url,
-                        domain=domain,
-                        snippet=(page.summary or "")[:260].replace("\n", " "),
-                        credibility_tag=tag,
-                        tier=tier,
-                    )
-                )
-            except Exception:
-                continue
-    except Exception:
-        return []
-    return items
-
-
-def _search_duckduckgo_instant(query: str, max_results: int = 3) -> list[SourceItem]:
-    """Query DuckDuckGo Instant Answer JSON API for additional verified links."""
-    try:
-        resp = requests.get(
-            "https://api.duckduckgo.com/",
-            params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
-            timeout=6,
-        )
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        items: list[SourceItem] = []
-        abstract_url = (data.get("AbstractURL") or "").strip()
-        if abstract_url.startswith(("http://", "https://")):
-            domain, tag, tier, is_blocked = classify_domain_credibility(abstract_url)
-            if not is_blocked:
-                items.append(
-                    SourceItem(
-                        title=(data.get("Heading") or domain)[:140],
-                        url=abstract_url,
-                        domain=domain,
-                        snippet=(data.get("AbstractText") or "")[:260],
-                        credibility_tag=tag,
-                        tier=tier,
-                    )
-                )
-        for topic in data.get("RelatedTopics", [])[:max_results]:
-            if isinstance(topic, dict) and topic.get("FirstURL"):
-                url = topic["FirstURL"]
-                domain, tag, tier, is_blocked = classify_domain_credibility(url)
-                if is_blocked:
-                    continue
-                items.append(
-                    SourceItem(
-                        title=(topic.get("Text") or domain)[:100],
-                        url=url,
-                        domain=domain,
-                        snippet=(topic.get("Text") or "")[:240],
-                        credibility_tag=tag,
-                        tier=tier,
-                    )
-                )
-        return items[:max_results]
-    except Exception:
-        return []
-
-
-def _relevance_score(item: SourceItem, query_tokens: set[str]) -> int:
-    text = f"{item.title} {item.snippet}".lower()
-    return sum(1 for tok in query_tokens if tok in text)
-
-
-def search_evidence(query: str, max_results: int = 4) -> list[SourceItem]:
-    """Gather, deduplicate, and rank real external sources using Tier 1 > Tier 2 > Tier 3."""
-    results: list[SourceItem] = []
-
-    if GOOGLE_FACT_CHECK_API_KEY:
-        results.extend(_search_google_fact_check(query, max_results=3))
-    if TAVILY_API_KEY:
-        results.extend(_search_tavily(query, max_results=max_results))
-    if len(results) < max_results:
-        results.extend(_search_duckduckgo_instant(query, max_results=2))
-    if len(results) < max_results:
-        results.extend(_search_wikipedia(query, max_results=2))
-
-    seen_urls: set[str] = set()
-    deduped: list[SourceItem] = []
-    for item in results:
-        if item.url not in seen_urls:
-            seen_urls.add(item.url)
-            deduped.append(item)
-
-    query_tokens = {tok for tok in re.findall(r"[a-z0-9]{3,}", query.lower())}
-    ranked = sorted(
-        deduped,
-        key=lambda src: (src.tier, -_relevance_score(src, query_tokens)),
-    )
-    return ranked[:max_results]
+def search_evidence(_query: str, _max_results: int = 4) -> list[SourceItem]:
+    """RAG search is intentionally disabled; sources must come from verified AI outputs."""
+    return []
